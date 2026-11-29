@@ -6249,7 +6249,6 @@ var index_default = {
       // هدرهای استاندارد سابسکریپشن برای تمام کلاینت‌ها
       const profileTitle = url.searchParams.get("title") || slugConfig?.title || targetSlug || "";
       const commonHeaders = {
-        "subscription-userinfo": `upload=0; download=0; total=107374182400; expire=0`,
         "profile-update-interval": "24",
         "cache-control": "no-cache, no-store, must-revalidate"
       };

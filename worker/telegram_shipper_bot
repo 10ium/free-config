@@ -2473,7 +2473,7 @@ async function showUserProfileMenu(chatId, user, token, db) {
       [{ text: '🔗 ساختار رابطه (تک‌همسری/چندعشقی)', callback_data: 'step_structure' }],
       [{ text: '📐 ترجیح اختلاف سنی', callback_data: 'step_age_diff' }],
       [{ text: '🗺 محدوده فاصله مکانی مجاز', callback_data: 'step_distance' }],
-      [{ text: '🕊 مذهب و اهمیت آن', callback_data: 'step_religion' }],
+      [{ text: '🕊 مذهب', callback_data: 'step_religion' }],
       [{ text: '⛓ نقش‌های مکمل (BDSM)', callback_data: 'step_bdsm' }],
       [{ text: profile.is_global_opted_out ? '🔴 حضور در شیپینگ: غیرفعال (فعال‌سازی)' : '🟢 حضور در شیپینگ: فعال (غیرفعال‌سازی)', callback_data: 'toggle_global_optout', style: profile.is_global_opted_out ? 'success' : 'danger' }],
       [{ text: '🚫 لیست سیاه شیپ', callback_data: 'block_ship_menu' }],

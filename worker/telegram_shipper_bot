@@ -30,7 +30,7 @@ function safeJsonArrayOrItem(val) {
 // ۳. اضافه شدن تمامی بخش‌های پروفایل (ساختار رابطه، وضعیت تأهل، بازه سنی، محدوده مکانی، باورها)
 // ۴. حالت خصوصی ادمین (چک کردن حضور سازنده در گروه) و بلک‌لیست/وایت‌لیست
 // ۵. شیپ مستقیم در پیوی با ثبت لینک گروه مشترک و اشتراک آیدی
-// ۶. مدیریت خطای تایپی شهر با ۱۶۷۲ شهر در D1
+// ۶. مدیریت خطای تایپی شهر با ۱۴۶۰ شهر در D1
 // =========================================================================
 
 // =========================================================================
@@ -88,13 +88,22 @@ function isNegativeReaction(e) {
 
 const cooldowns = new Map();
 
-// حافظه فوق‌سریع لبه (In-Memory Edge Cache) برای بهینه‌سازی ۹۹.۹٪ مصرف سهمیه D1 و حفظ حریم خصوصی
+// حافظه فوق‌سریع لبه (In-Memory Edge Cache) برای بهینه‌سازی مصرف سهمیه D1 و حفظ حریم خصوصی
 const knownGroupMembers = new Set();
 const knownGroups = new Set();
 const bdayCheckCache = new Set();
+const adminSyncCache = new Map();
+const bannedUsersCache = { fetchedAt: 0, set: new Set() };
+const birthUsersCache = { fetchedAt: 0, dateStr: '', map: new Map() };
 
 function isRateLimited(key, limitMs = 2000) {
   const now = Date.now();
+  if (cooldowns.size > 5000) {
+    for (const [k, ts] of cooldowns.entries()) {
+      if (now - ts > 60000) cooldowns.delete(k);
+    }
+    if (cooldowns.size > 5000) cooldowns.clear();
+  }
   if (cooldowns.has(key)) {
     const last = cooldowns.get(key);
     if (now - last < limitMs) return true;
@@ -102,6 +111,14 @@ function isRateLimited(key, limitMs = 2000) {
   cooldowns.set(key, now);
   return false;
 }
+
+async function getBannedUsersSet(db) {
+  const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
+  const list = safeJsonArray(banSetting?.value).filter(id => Number.isSafeInteger(id));
+  return new Set(list);
+}
+
+function invalidateBannedUsersCache() {}
 
 // استخراج تاریخ شمسی جاری (سال، ماه، روز)
 
@@ -123,6 +140,7 @@ function getShamsiDetails() {
   const now = new Date();
   try {
     const formatter = new Intl.DateTimeFormat('en-US-u-ca-persian', {
+      timeZone: 'Asia/Tehran',
       year: 'numeric',
       month: 'numeric',
       day: 'numeric'
@@ -133,7 +151,8 @@ function getShamsiDetails() {
     const d = parseInt(parts.find(p => p.type === 'day')?.value || '1', 10);
     return { year: y, month: m, day: d };
   } catch {
-    return { year: now.getFullYear() - 621, month: 1, day: 1 };
+    const tehran = new Date(now.getTime() + (3.5 * 60 * 60 * 1000));
+    return { year: tehran.getUTCFullYear() - 621, month: 1, day: 1 };
   }
 }
 
@@ -202,12 +221,79 @@ function normalizeDigits(str) {
 
 async function tgCall(token, method, payload) {
   const url = `https://api.telegram.org/bot${token}/${method}`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      let data = null;
+      if (typeof res.text === 'function') {
+        const raw = await res.text();
+        try {
+          data = JSON.parse(raw);
+        } catch {
+          data = { ok: false, error_code: res.status || 0, description: raw?.slice(0, 200) || 'Invalid JSON response' };
+        }
+      } else if (typeof res.json === 'function') {
+        data = await res.json();
+      } else {
+        data = { ok: false, error_code: res.status || 0, description: 'Unsupported response body' };
+      }
+
+      if (data && data.ok === false && (data.error_code === 429 || res.status === 429) && attempt === 0) {
+        const retryAfter = Number(data?.parameters?.retry_after || 1);
+        const waitMs = Math.min(Math.max(retryAfter, 0.5), 3) * 1000;
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      if (data && data.ok === false) {
+        console.warn(`tgCall(${method}) error:`, data.error_code, data.description);
+      }
+      return data || { ok: false, description: 'Empty response' };
+    } catch (err) {
+      console.error(`tgCall(${method}) network error:`, err?.message || err);
+      if (attempt === 1) {
+        return { ok: false, error_code: 0, description: err?.message || 'Network error' };
+      }
+    }
+  }
+  return { ok: false, description: 'tgCall failed' };
+}
+
+function isBotBlockedError(tgRes) {
+  if (!tgRes || tgRes.ok) return false;
+  const code = tgRes.error_code;
+  const desc = String(tgRes.description || '').toLowerCase();
+  return code === 403 || desc.includes('blocked') || desc.includes('deactivated') || desc.includes('chat not found') || desc.includes("can't initiate conversation");
+}
+
+async function sendEphemeralGroupReply(token, chatId, threadId, userId, text, options = {}) {
+  const { callbackQueryId = null, ephemeralMsgId = null, replyMarkup = null } = options;
+  const ephemeralParams = callbackQueryId
+    ? { callback_query_id: callbackQueryId }
+    : (userId ? { receiver_user_id: userId } : null);
+
+  if (ephemeralParams) {
+    const payload = {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ephemeral_message_parameters: ephemeralParams,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      ...(ephemeralMsgId ? { reply_parameters: { ephemeral_message_id: ephemeralMsgId } } : {}),
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {})
+    };
+    const ephRes = await tgCall(token, 'sendMessage', payload);
+    if (ephRes?.ok) return ephRes;
+  }
+
+  return await sendMessage(token, chatId, text, {
+    ...(threadId ? { message_thread_id: threadId } : {}),
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {})
   });
-  return await res.json();
 }
 
 async function sendMessage(token, chatId, text, options = {}) {
@@ -427,22 +513,6 @@ const DISTANCE_OPTIONS = [
   { text: 'سراسر ایران (رابطه از راه دور)', km: 3000 }
 ];
 
-const RELIGIONS = [
-  'شیعه',
-  'بدون وابستگی مذهبی',
-  'سنی',
-  'خداناباور (آتئیست) | Atheist',
-  'ندانم‌گرا (آگنوستیک) | Agnostic',
-  'معنوی بدون مذهب خاص | Spiritual',
-  'دئیست (باور به خدا بدون دین) | Deist',
-  'زرتشتی',
-  'مسیحی',
-  'بهایی',
-  'یهودی',
-  'سایر ادیان و باورها',
-  'ترجیح می‌دهم نگویم'
-];
-
 const BDSM_ROLES = [
   'مسلط (دامیننت)',
   'مطیع (سابمیسیو)',
@@ -462,50 +532,93 @@ export default {
     const url = new URL(request.url);
     const BOT_TOKEN = env.BOT_TOKEN;
     const DB = env.DB;
+    const WEBHOOK_SECRET = env.WEBHOOK_SECRET || '';
 
     if (!BOT_TOKEN || !DB) {
       return new Response('Environment missing BOT_TOKEN or DB', { status: 500 });
     }
 
     if (request.method === 'GET') {
+      if (url.pathname === '/set_webhook' || url.pathname === '/webhook_info') {
+        if (WEBHOOK_SECRET) {
+          const provided = url.searchParams.get('secret') || request.headers.get('X-Webhook-Secret') || '';
+          if (provided !== WEBHOOK_SECRET) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+        }
+      }
+
       if (url.pathname === '/set_webhook') {
         const whUrl = `${url.origin}`;
-        const setRes = await tgCall(BOT_TOKEN, 'setWebhook', {
+        const whPayload = {
           url: whUrl,
-          allowed_updates: ['message', 'edited_message', 'callback_query', 'message_reaction', 'message_reaction_count']
-        });
+          allowed_updates: [
+            'message',
+            'edited_message',
+            'callback_query',
+            'inline_query',
+            'widget_query',
+            'chat_member',
+            'my_chat_member',
+            'message_reaction',
+            'message_reaction_count'
+          ]
+        };
+        if (WEBHOOK_SECRET) whPayload.secret_token = WEBHOOK_SECRET;
+
+        const setRes = await tgCall(BOT_TOKEN, 'setWebhook', whPayload);
 
         // ثبت دستورات منوی تلگرام برای پیوی (Private Chats)
         await tgCall(BOT_TOKEN, 'setMyCommands', {
           commands: [
             { command: 'start', description: 'شروع و منوی شناسنامه عشقی' },
             { command: 'profile', description: 'مشاهده و ویرایش پروفایل' },
+            { command: 'settings', description: 'تنظیمات و شناسنامه عشقی' },
+            { command: 'card', description: 'کارت گرافیکی شناسنامه عشقی' },
             { command: 'status', description: 'وضعیت جُفت امروز من در گروه‌ها' },
             { command: 'myblocks', description: 'لیست کاربران مسدود شده' },
             { command: 'explore', description: 'کشف گروه‌های فعال جُفت‌چین' },
             { command: 'noship', description: 'خاموش‌سازی شیپ در کل گروه‌ها' },
             { command: 'shipme', description: 'فعال‌سازی شیپ در کل گروه‌ها' },
+            { command: 'cancel', description: 'لغو عملیات فعلی' },
             { command: 'help', description: 'راهنمای کامل امکانات ربات' }
           ],
           scope: { type: 'all_private_chats' }
         });
 
-        // ثبت دستورات منوی تلگرام برای گروه‌ها (Group Chats)
+        const groupUserCommands = [
+          { command: 'shipping', description: 'شلیک تیر کیوپید و شیپ روزانه' },
+          { command: 'shiphistory', description: 'تاریخچه زوج‌های برگزیده گروه' },
+          { command: 'myship', description: 'وضعیت مخفی امروز من در گروه', is_ephemeral: true },
+          { command: 'blockship', description: 'مسدودسازی دوطرفه شیپ با یک نفر' },
+          { command: 'noship', description: 'خروج مخفی از شیپ در کل گروه‌ها', is_ephemeral: true },
+          { command: 'shipme', description: 'فعال‌سازی مخفی شیپ در کل گروه‌ها', is_ephemeral: true },
+          { command: 'help', description: 'راهنمای دستورات گروه' }
+        ];
+
+        // ثبت دستورات منوی تلگرام برای اعضای عادی گروه‌ها
         await tgCall(BOT_TOKEN, 'setMyCommands', {
-          commands: [
-            { command: 'shipping', description: 'شلیک تیر کیوپید و شیپ روزانه' },
-            { command: 'shiphistory', description: 'تاریخچه زوج‌های برگزیده گروه' },
-            { command: 'blockship', description: 'مسدودسازی دوطرفه شیپ با یک نفر' },
-            { command: 'noship', description: 'خروج از شیپ در کل گروه‌ها' },
-            { command: 'shipme', description: 'فعال‌سازی شیپ در کل گروه‌ها' },
-            { command: 'promote', description: 'ثبت گروه در ویترین جُفت‌چین' },
-            { command: 'help', description: 'راهنمای دستورات گروه' }
-          ],
+          commands: groupUserCommands,
           scope: { type: 'all_group_chats' }
         });
 
+        // ثبت دستورات اختصاصی مدیران گروه (همه دستورات + ثبت گروه در ویترین)
+        await tgCall(BOT_TOKEN, 'setMyCommands', {
+          commands: [
+            ...groupUserCommands,
+            { command: 'promote', description: 'ثبت گروه در ویترین جُفت‌چین' }
+          ],
+          scope: { type: 'all_chat_administrators' }
+        });
+
+        // فعال‌سازی حالت اینلاین (Inline Mode) از طریق Bot API 10.5
+        const settingsRes = await tgCall(BOT_TOKEN, 'setMySettings', {
+          supports_inline_queries: true,
+          inline_query_placeholder: 'نام مخاطب یا خالی برای شانس امروز...'
+        });
+
         const infoRes = await tgCall(BOT_TOKEN, 'getWebhookInfo', {});
-        return new Response(JSON.stringify({ status: 'webhook_and_commands_configured', setRes, infoRes }), {
+        return new Response(JSON.stringify({ status: 'webhook_and_commands_configured', setRes, settingsRes, infoRes }), {
           headers: { 'Content-Type': 'application/json' }
         });
       }
@@ -526,9 +639,16 @@ export default {
       return new Response('Method Not Allowed', { status: 405 });
     }
 
+    if (WEBHOOK_SECRET) {
+      const secretHeader = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
+      if (secretHeader !== WEBHOOK_SECRET) {
+        return new Response('Unauthorized', { status: 401 });
+      }
+    }
+
     try {
       const update = await request.json();
-      ctx.waitUntil(handleUpdate(update, BOT_TOKEN, DB));
+      ctx.waitUntil(handleUpdate(update, BOT_TOKEN, DB, env));
       return new Response('OK');
     } catch (err) {
       console.error('Update error:', err);
@@ -537,13 +657,33 @@ export default {
   }
 };
 
-async function handleUpdate(update, token, db) {
+async function handleUpdate(update, token, db, env = {}) {
+  if (update.my_chat_member) {
+    await handleMyChatMember(update.my_chat_member, db);
+    return;
+  }
+
+  if (update.chat_member) {
+    await handleChatMemberUpdate(update.chat_member, db);
+    return;
+  }
+
+  if (update.inline_query) {
+    await handleInlineQuery(update.inline_query, token, db);
+    return;
+  }
+
+  if (update.widget_query) {
+    await handleWidgetQuery(update.widget_query, token, db);
+    return;
+  }
+
   const incomingMsg = update.message || (update.edited_message ? { ...update.edited_message, _isEdited: true } : null);
   const fromUser = incomingMsg?.from || update.callback_query?.from || update.message_reaction?.user;
   const msgText = (incomingMsg?.text || incomingMsg?.caption || '').trim();
   const parsedCmd = parseBotCommand(msgText);
-  const isOptCmd = parsedCmd === '/noship' || parsedCmd === '/shipme' || parsedCmd === '/blockship';
-  const isServiceEvent = Boolean(incomingMsg?.left_chat_member || incomingMsg?.new_chat_members);
+  const isOptCmd = parsedCmd === '/noship' || parsedCmd === '/shipme' || parsedCmd === '/blockship' || parsedCmd === '/myship' || parsedCmd === '/cancel';
+  const isServiceEvent = Boolean(incomingMsg?.left_chat_member || incomingMsg?.new_chat_members || incomingMsg?.users_shared);
   const isNormalGroupChatter = incomingMsg && (incomingMsg.chat?.type === 'group' || incomingMsg.chat?.type === 'supergroup') && !parsedCmd && !isServiceEvent;
 
   // جلوگیری از اسپم با جداسازی پیام و دکمه (تایید فوری دکمه‌های شیشه‌ای بعد از دستور یا فوروارد بدون سوختن کلیک کاربر)
@@ -556,10 +696,9 @@ async function handleUpdate(update, token, db) {
       return;
     }
 
-    // بررسی کاربر مسدود شده توسط ادمین
-    const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-    const bannedList = safeJsonArray(banSetting?.value);
-    if (bannedList.includes(fromUser.id)) {
+    // بررسی کاربر مسدود شده توسط ادمین (با کش ۶۰ ثانیه‌ای)
+    const bannedSet = await getBannedUsersSet(db);
+    if (bannedSet.has(fromUser.id)) {
       if (incomingMsg?.chat?.type === 'private') {
         await sendMessage(token, incomingMsg.chat.id, `⛔ <b>دسترسی شما به این ربات توسط مدیریت کل مسدود شده است.</b>`);
       }
@@ -583,12 +722,60 @@ async function handleUpdate(update, token, db) {
   }
 
   if (incomingMsg) {
-    await handleMessage(incomingMsg, token, db);
+    await handleMessage(incomingMsg, token, db, env);
     return;
   }
 }
 
-async function handleMessage(msg, token, db) {
+async function handleMyChatMember(upd, db) {
+  const chat = upd.chat;
+  const status = upd.new_chat_member?.status;
+  if (!chat || (chat.type !== 'group' && chat.type !== 'supergroup')) return;
+
+  if (status === 'left' || status === 'kicked') {
+    knownGroups.delete(chat.id);
+    adminSyncCache.delete(chat.id);
+    await db.prepare(`UPDATE groups SET is_active = 0 WHERE chat_id = ?`).bind(chat.id).run();
+    await db.prepare(`UPDATE group_directory SET is_public_listed = 0 WHERE chat_id = ?`).bind(chat.id).run();
+    return;
+  }
+
+  if (status === 'member' || status === 'administrator') {
+    knownGroups.add(chat.id);
+    await db.prepare(`
+      INSERT INTO groups (chat_id, title, username, is_forum, is_active)
+      VALUES (?, ?, ?, ?, 1)
+      ON CONFLICT(chat_id) DO UPDATE SET title = excluded.title, username = excluded.username, is_forum = excluded.is_forum, is_active = 1;
+    `).bind(chat.id, chat.title || '', chat.username || null, chat.is_forum ? 1 : 0).run();
+  }
+}
+
+async function handleChatMemberUpdate(upd, db) {
+  const chat = upd.chat;
+  const newM = upd.new_chat_member;
+  const user = newM?.user;
+  if (!chat || (chat.type !== 'group' && chat.type !== 'supergroup') || !user) return;
+  if (user.is_bot || SYSTEM_TELEGRAM_USER_IDS.has(user.id)) return;
+
+  const status = newM.status;
+  const isGone = status === 'left' || status === 'kicked' || (status === 'restricted' && newM.is_member === false);
+  if (isGone) {
+    knownGroupMembers.delete(`${chat.id}_${user.id}`);
+    await db.prepare(`DELETE FROM group_members WHERE chat_id = ? AND user_id = ?`).bind(chat.id, user.id).run();
+    return;
+  }
+
+  if (status === 'member' || status === 'administrator' || status === 'creator' || status === 'restricted') {
+    knownGroupMembers.add(`${chat.id}_${user.id}`);
+    await db.prepare(`
+      INSERT INTO group_members (chat_id, user_id, first_name, username, last_active)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(chat_id, user_id) DO UPDATE SET first_name = excluded.first_name, username = excluded.username, last_active = CURRENT_TIMESTAMP;
+    `).bind(chat.id, user.id, user.first_name || '', user.username || null).run();
+  }
+}
+
+async function handleMessage(msg, token, db, env = {}) {
   const chatId = msg.chat.id;
   const isGroup = msg.chat.type === 'group' || msg.chat.type === 'supergroup';
   const isPrivate = msg.chat.type === 'private';
@@ -600,6 +787,12 @@ async function handleMessage(msg, token, db) {
   // مدیریت پیام‌های ویرایش‌شده: فقط دستورات حیاتی خروج/بلاک/ورود پردازش می‌شوند تا تاریخچه چت تغییر نکند
   if (msg._isEdited) {
     if (cmd !== '/noship' && cmd !== '/shipme' && cmd !== '/blockship') return;
+  }
+
+  // پشتیبانی از انتخابگر بومی کاربر تلگرام در پیوی (KeyboardButtonRequestUsers -> users_shared)
+  if (isPrivate && msg.users_shared?.users?.length > 0 && fromUser && !isSystemOrAnonymousSender(fromUser, msg)) {
+    await handleSharedUserSelection(chatId, fromUser, msg.users_shared, token, db);
+    return;
   }
 
   // ۲. حذف آنی کاربر در صورت لفت دادن یا اخراج و ثبت ورود حتی اگر اکشن توسط ادمین ناشناس یا ربات مدیریتی انجام شده باشد
@@ -687,13 +880,18 @@ async function handleMessage(msg, token, db) {
 
     if (cmd === '/noship') {
       await setGlobalOptOutStatus(db, fromUser, true);
-      await sendMessage(token, chatId, `❌ <b>${escapeHtml(fromUser.first_name)}</b> عزیز، حضور شما در گردونه شیپینگ در تمام گروه‌ها خاموش شد.`, { message_thread_id: threadId });
+      await sendEphemeralGroupReply(token, chatId, threadId, fromUser.id, `❌ <b>${escapeHtml(fromUser.first_name)}</b> عزیز، حضور شما در گردونه شیپینگ در تمام گروه‌ها خاموش شد.`, { ephemeralMsgId: msg.ephemeral_message_id });
       return;
     }
 
     if (cmd === '/shipme') {
       await setGlobalOptOutStatus(db, fromUser, false);
-      await sendMessage(token, chatId, `✅ <b>${escapeHtml(fromUser.first_name)}</b> عزیز، حضور شما در گردونه شیپینگ در تمام گروه‌ها مجدداً فعال شد!`, { message_thread_id: threadId });
+      await sendEphemeralGroupReply(token, chatId, threadId, fromUser.id, `✅ <b>${escapeHtml(fromUser.first_name)}</b> عزیز، حضور شما در گردونه شیپینگ در تمام گروه‌ها مجدداً فعال شد!`, { ephemeralMsgId: msg.ephemeral_message_id });
+      return;
+    }
+
+    if (cmd === '/myship') {
+      await handleGroupMyShipEphemeral(chatId, threadId, fromUser, msg.ephemeral_message_id, token, db);
       return;
     }
 
@@ -727,36 +925,54 @@ async function handleMessage(msg, token, db) {
   }
 
   if (isPrivate) {
-    if (text.startsWith('/start') || text.startsWith('/profile')) {
+    if (cmd === '/start' || cmd === '/profile' || cmd === '/settings') {
+      await db.prepare(`UPDATE user_profiles SET onboarding_step = 'done' WHERE user_id = ?`).bind(fromUser.id).run();
       await showUserProfileMenu(chatId, fromUser, token, db);
       return;
     }
 
-    if (text.startsWith('/status')) {
+    if (cmd === '/card') {
+      await sendProfileWidgetCard(chatId, fromUser, token, db);
+      return;
+    }
+
+    if (cmd === '/cancel' || text === '❌ انصراف') {
+      const prevProf = await db.prepare(`SELECT onboarding_step FROM user_profiles WHERE user_id = ?`).bind(fromUser.id).first();
+      const wasBlockStep = prevProf?.onboarding_step === 'waiting_block_target' || prevProf?.onboarding_step === 'waiting_manage_target';
+      await db.prepare(`UPDATE user_profiles SET onboarding_step = 'done' WHERE user_id = ?`).bind(fromUser.id).run();
+      await sendMessage(token, chatId, `✅ عملیات لغو شد.`, { reply_markup: { remove_keyboard: true } });
+      if (wasBlockStep) await showBlockShipMenu(chatId, fromUser, token, db);
+      else await showUserProfileMenu(chatId, fromUser, token, db);
+      return;
+    }
+
+    if (cmd === '/status') {
       await showUserStatus(chatId, fromUser.id, token, db);
       return;
     }
 
-    if (text.startsWith('/myblocks')) {
+    if (cmd === '/myblocks') {
       await showBlockShipMenu(chatId, fromUser, token, db);
       return;
     }
 
-    if (text.startsWith('/explore')) {
+    if (cmd === '/explore') {
       await showGroupDirectory(chatId, token, db);
       return;
     }
 
-    if (text.startsWith('/help')) {
+    if (cmd === '/help') {
       const helpMsg = `🏹 <b>راهنمای جامع ربات جُفت‌چین (Cupid):</b>\n\n` +
-        `• <code>/start</code> یا <code>/profile</code> : مشاهده شناسنامه عشقی و ویرایش تنظیمات\n` +
+        `• <code>/start</code>، <code>/profile</code> یا <code>/settings</code> : مشاهده شناسنامه عشقی و ویرایش تنظیمات\n` +
+        `• <code>/card</code> : دریافت کارت گرافیکی تعاملی شناسنامه شما\n` +
         `• <code>/status</code> : بررسی وضعیت شیپینگ امروز شما در تمام گروه‌ها\n` +
         `• <code>/myblocks</code> : مشاهده لیست مسدودی‌ها و حذف آن‌ها برای شیپ دوباره\n` +
         `• <code>/explore</code> : کشف گروه‌های فعال و دوستانه برای شیپینگ\n` +
         `• <code>/noship</code> : خاموش کردن حضور شما در تمام گروه‌ها\n` +
-        `• <code>/shipme</code> : فعال‌سازی مجدد حضور شما در شیپینگ‌ها\n\n` +
+        `• <code>/shipme</code> : فعال‌سازی مجدد حضور شما در شیپینگ‌ها\n` +
+        `• <code>/cancel</code> : لغو مرحله فعلی و بازگشت به منو\n\n` +
         `💡 <b>تایید یا مسدودسازی سریع در پیوی:</b>\n` +
-        `هر زمان می‌توانید پیام یک نفر را به اینجا <b>فوروارد</b> کنید یا <b>@username</b> / <b>آیدی عددی</b> او را بفرستید تا همان لحظه اجازه شیپ شدن دوباره یا مسدودکردنش را تنظیم کنید!\n\n` +
+        `هر زمان می‌توانید پیام یک نفر را به اینجا <b>فوروارد</b> کنید، از دکمه <b>انتخاب فرد از تلگرام</b> در لیست سیاه استفاده کنید یا <b>@username</b> / <b>آیدی عددی</b> او را بفرستید تا همان لحظه اجازه شیپ شدن دوباره یا مسدودکردنش را تنظیم کنید!\n\n` +
         `🎯 <b>نحوه کارکرد:</b>\n` +
         `اطلاعات شما در پیوی کاملاً محرمانه ذخیره شده و فقط برای محاسبه دقیق درصد سازگاری (شهر، سن، اهداف، ساختار و مکمل‌های روحی) استفاده می‌شود!`;
       await sendMessage(token, chatId, helpMsg);
@@ -771,12 +987,13 @@ async function handleMessage(msg, token, db) {
 
     if (cmd === '/setowner') {
       const ownerSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'owner_id'`).first();
-      let ownerId = parseInt(ownerSetting?.value || '0', 10);
-      const parts = text.split(' ');
-      const secret = parts[1];
-      // امنیت کامل: تعیین مالک فقط با رمز عبور مدیر کل یا شناسه قفل‌شده در دیتابیس
-      if (secret === 'cupid2026' || (ownerId === 0 && fromUser.id)) {
-        await db.prepare(`UPDATE bot_settings SET value = ? WHERE key = 'owner_id'`).bind(fromUser.id.toString()).run();
+      const ownerId = parseInt(ownerSetting?.value || '0', 10);
+      const parts = text.trim().split(/\s+/);
+      const secret = parts[1] || '';
+      const envSecret = env?.OWNER_CLAIM_SECRET || '';
+      // امنیت کامل: مالکیت فقط وقتی ownerId صفر است (و با تطابق سکرت محیطی در صورت تنظیم) ثبت و سپس قفل می‌شود
+      if (ownerId === 0 && fromUser?.id && (!envSecret || secret === envSecret)) {
+        await db.prepare(`INSERT INTO bot_settings (key, value) VALUES ('owner_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(fromUser.id.toString()).run();
         await sendMessage(token, chatId, `👑 <b>شما به عنوان مالک و ادمین کل ربات تایید و در دیتابیس قفل شدید!</b>\nشناسه شما: <code>${fromUser.id}</code>\n\nاز این پس فقط شناسه شما می‌تواند از دستورات اختصاصی مانند <code>/forceship</code> استفاده کند.`);
         return;
       } else {
@@ -791,7 +1008,7 @@ async function handleMessage(msg, token, db) {
       return;
     }
 
-    if (text.startsWith('/admin')) {
+    if (cmd === '/admin') {
       await handleAdminPanel(chatId, fromUser.id, text, token, db);
       return;
     }
@@ -800,24 +1017,37 @@ async function handleMessage(msg, token, db) {
   }
 }
 
-// بررسی و ارسال تبریک تولد کاربر در گروه
+// بررسی و ارسال تبریک تولد کاربر در گروه (با کش ۱۵ دقیقه‌ای کاربران متولد امروز برای جلوگیری از کوئری تکراری)
 async function checkBirthdayGreeting(chatId, threadId, user, token, db) {
-  const profile = await db.prepare(`SELECT birth_year, birth_month, birth_day, last_birthday_year FROM user_profiles WHERE user_id = ?`).bind(user.id).first();
-  if (!profile || !profile.birth_month || !profile.birth_day) return;
-
   const shamsi = getShamsiDetails();
-  // اگر ماه و روز جاری با تاریخ تولد کاربر یکی بود و امسال تبریک نگرفته بود
-  if (profile.birth_month === shamsi.month && profile.birth_day === shamsi.day) {
-    if (profile.last_birthday_year !== shamsi.year) {
-      // ثبت در دیتابیس برای جلوگیری از ارسال مجدد در سال جاری
-      await db.prepare(`UPDATE user_profiles SET last_birthday_year = ? WHERE user_id = ?`).bind(shamsi.year, user.id).run();
+  const shamsiDateKey = `${shamsi.year}-${shamsi.month}-${shamsi.day}`;
+  const now = Date.now();
 
-      const ageText = profile.birth_year ? ` و ورود به <b>${shamsi.year - profile.birth_year} سالگی</b>` : '';
-      const bdayMsg = `🎂🎉 <b>امروز تولد ${userMention(user.id, user.first_name, user.username)} عزیز است!</b>\n` +
-        `کیوپید و اعضای گروه فرارسیدن سالروز تولدت${ageText} را صمیمانه تبریک می‌گویند! الهی سالی پر از عشق، سازگاری و زیباترین لحظات زندگی پیش روت باشه! ❤️✨🎈`;
-
-      await sendMessage(token, chatId, bdayMsg, { message_thread_id: threadId });
+  if (birthUsersCache.dateStr !== shamsiDateKey || now - birthUsersCache.fetchedAt > 15 * 60 * 1000) {
+    const res = await db.prepare(
+      `SELECT user_id, birth_year, birth_month, birth_day, last_birthday_year FROM user_profiles WHERE birth_month = ? AND birth_day = ?`
+    ).bind(shamsi.month, shamsi.day).all();
+    const map = new Map();
+    for (const row of (res?.results || [])) {
+      map.set(row.user_id, row);
     }
+    birthUsersCache.map = map;
+    birthUsersCache.dateStr = shamsiDateKey;
+    birthUsersCache.fetchedAt = now;
+  }
+
+  const profile = birthUsersCache.map.get(user.id);
+  if (!profile) return;
+
+  if (profile.last_birthday_year !== shamsi.year) {
+    profile.last_birthday_year = shamsi.year;
+    await db.prepare(`UPDATE user_profiles SET last_birthday_year = ? WHERE user_id = ?`).bind(shamsi.year, user.id).run();
+
+    const ageText = profile.birth_year ? ` و ورود به <b>${shamsi.year - profile.birth_year} سالگی</b>` : '';
+    const bdayMsg = `🎂🎉 <b>امروز تولد ${userMention(user.id, user.first_name, user.username)} عزیز است!</b>\n` +
+      `کیوپید و اعضای گروه فرارسیدن سالروز تولدت${ageText} را صمیمانه تبریک می‌گویند! الهی سالی پر از عشق، سازگاری و زیباترین لحظات زندگی پیش روت باشه! ❤️✨🎈`;
+
+    await sendMessage(token, chatId, bdayMsg, { message_thread_id: threadId });
   }
 }
 
@@ -834,7 +1064,7 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
 
   const effectiveForce = isForce && isOwner;
 
-  if (!isReroll && !effectiveForce && isRateLimited(`ship_${chatId}`, 3000)) return;
+  if (!isReroll && !effectiveForce && isRateLimited(`ship_${chatId}_${threadId || 0}`, 3000)) return;
 
   // ۱. بررسی وضعیت دسترسی ادمین (حالت عمومی vs خصوصی)
   const groupRow = await db.prepare(`SELECT * FROM groups WHERE chat_id = ?`).bind(chatId).first();
@@ -871,8 +1101,7 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
     const existingIds = [existing.user1_id, existing.user2_id];
     if (existing.user3_id) existingIds.push(existing.user3_id);
 
-    const banCheck = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-    const banSetExisting = new Set(safeJsonArray(banCheck?.value));
+    const banSetExisting = await getBannedUsersSet(db);
 
     let invalidatedByStatus = existingIds.some(id => banSetExisting.has(id));
     if (!invalidatedByStatus) {
@@ -886,7 +1115,10 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
       }
     }
     if (!invalidatedByStatus) {
-      const blkRows = await db.prepare(`SELECT user_id, blocked_user_id FROM user_ship_blocks`).all();
+      const ph = existingIds.map(() => '?').join(',');
+      const blkRows = await db.prepare(
+        `SELECT user_id, blocked_user_id FROM user_ship_blocks WHERE user_id IN (${ph}) AND blocked_user_id IN (${ph})`
+      ).bind(...existingIds, ...existingIds).all();
       const blkSet = new Set((blkRows.results || []).map(b => `${b.user_id}_${b.blocked_user_id}`));
       for (let i = 0; i < existingIds.length; i++) {
         for (let j = i + 1; j < existingIds.length; j++) {
@@ -933,24 +1165,36 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
   }
 
   if (effectiveForce) {
-    await db.prepare(`UPDATE daily_couples SET reroll_count = 1 WHERE chat_id = ? AND ship_date = ? AND reroll_count = 0`).bind(chatId, tehran.dateStr).run();
+    await db.prepare(`UPDATE daily_couples SET reroll_count = 1 WHERE chat_id = ? AND (topic_id = ? OR topic_id = 0) AND ship_date = ? AND reroll_count = 0`).bind(chatId, threadId || 0, tehran.dateStr).run();
   }
 
-  const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-  const bannedList = safeJsonArray(banSetting?.value);
-  const bannedSet = new Set(bannedList);
+  const bannedSet = await getBannedUsersSet(db);
 
-  // اضافه کردن خودکار مدیران غیرناشناس گروه به لیست اعضا
+  // اضافه کردن خودکار مدیران غیرناشناس گروه به لیست اعضا (کش ۱ ساعته + ثبت دسته‌ای)
   try {
-    const adminRes = await tgCall(token, 'getChatAdministrators', { chat_id: chatId });
-    if (adminRes?.result && Array.isArray(adminRes.result)) {
-      for (const adm of adminRes.result) {
-        if (adm.user && !adm.user.is_bot && !adm.is_anonymous && !SYSTEM_TELEGRAM_USER_IDS.has(adm.user.id)) {
-          await db.prepare(`
-            INSERT INTO group_members (chat_id, user_id, first_name, username, last_active)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(chat_id, user_id) DO UPDATE SET first_name = excluded.first_name, username = excluded.username;
-          `).bind(chatId, adm.user.id, adm.user.first_name || '', adm.user.username || null).run();
+    const lastAdminSync = adminSyncCache.get(chatId) || 0;
+    if (Date.now() - lastAdminSync > 60 * 60 * 1000) {
+      adminSyncCache.set(chatId, Date.now());
+      const adminRes = await tgCall(token, 'getChatAdministrators', { chat_id: chatId });
+      if (adminRes?.result && Array.isArray(adminRes.result)) {
+        const adminStmts = [];
+        for (const adm of adminRes.result) {
+          if (adm.user && !adm.user.is_bot && !adm.is_anonymous && !SYSTEM_TELEGRAM_USER_IDS.has(adm.user.id)) {
+            adminStmts.push(
+              db.prepare(`
+                INSERT INTO group_members (chat_id, user_id, first_name, username, last_active)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET first_name = excluded.first_name, username = excluded.username;
+              `).bind(chatId, adm.user.id, adm.user.first_name || '', adm.user.username || null)
+            );
+          }
+        }
+        if (adminStmts.length > 0) {
+          if (typeof db.batch === 'function') {
+            await db.batch(adminStmts);
+          } else {
+            for (const s of adminStmts) await s.run();
+          }
         }
       }
     }
@@ -975,13 +1219,9 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
       up.relationship_goal, 
       up.relationship_structure, 
       up.relationship_status, 
-      up.religion, 
-      up.religion_importance, 
       up.max_distance_km, 
-      up.distance_importance, 
       up.age_min_diff, 
       up.age_max_diff, 
-      up.bdsm_interest, 
       up.bdsm_roles
     FROM group_members gm
     LEFT JOIN user_profiles up ON gm.user_id = up.user_id
@@ -995,15 +1235,27 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
     return;
   }
 
-  const blocks = await db.prepare(`SELECT user_id, blocked_user_id FROM user_ship_blocks`).all();
-  const blockSet = new Set((blocks.results || []).map(b => `${b.user_id}_${b.blocked_user_id}`));
+  const blockSet = new Set();
+  const candIds = candidateList.map(u => u.user_id);
+  for (let i = 0; i < candIds.length; i += 80) {
+    const chunk = candIds.slice(i, i + 80);
+    const ph = chunk.map(() => '?').join(',');
+    const blkRows = await db.prepare(
+      `SELECT user_id, blocked_user_id FROM user_ship_blocks WHERE user_id IN (${ph})`
+    ).bind(...chunk).all();
+    for (const b of (blkRows.results || [])) {
+      blockSet.add(`${b.user_id}_${b.blocked_user_id}`);
+    }
+  }
 
   function isBlocked(idA, idB) {
     return blockSet.has(`${idA}_${idB}`) || blockSet.has(`${idB}_${idA}`);
   }
 
-  // بررسی برای شیپ چندنفره / ترایاد (Polyamory) با تضمین اعتبار ۳ جفت و حضور فیزیکی اعضا در گروه
-  const polyCandidates = candidateList.filter(u => (u.relationship_structure || '').includes('چندعشقی') || (u.relationship_structure || '').includes('Polyamory'));
+  // بررسی برای شیپ چندنفره / ترایاد (Polyamory) با تضمین اعتبار ۳ جفت و سقف ۳۵ نفر برای سرعت CPU ورکر
+  const polyCandidates = candidateList
+    .filter(u => (u.relationship_structure || '').includes('چندعشقی') || (u.relationship_structure || '').includes('Polyamory'))
+    .slice(0, 35);
   let bestTriad = null;
   if (polyCandidates.length >= 3) {
     const triadOptions = [];
@@ -1055,12 +1307,29 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
 
     const triadMsg = `💘 <b>ترایاد / شیپ چندنفره امروز گروه:</b>\n${m1} + ${m2} + ${m3} = 💖💖${scoreLine}${reasonLine}\n\n⏳ <i>انتخاب زوج بعدی: ${tehran.remainingStr} دیگر</i>`;
 
-    const sent = await sendMessage(token, chatId, triadMsg, { message_thread_id: threadId });
+    let insertedTriadId = null;
+    try {
+      const ins = await db.prepare(`
+        INSERT INTO daily_couples (chat_id, topic_id, message_id, ship_date, user1_id, user2_id, user3_id, compatibility_score, reason)
+        VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?)
+      `).bind(chatId, threadId || 0, tehran.dateStr, bestTriad.u1.user_id, bestTriad.u2.user_id, bestTriad.u3.user_id, bestTriad.score, bestTriad.reason).run();
+      insertedTriadId = ins?.meta?.last_row_id || null;
+    } catch (e) {
+      if (String(e?.message || e).includes('UNIQUE')) return;
+      throw e;
+    }
 
-    await db.prepare(`
-      INSERT INTO daily_couples (chat_id, topic_id, message_id, ship_date, user1_id, user2_id, user3_id, compatibility_score, reason)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(chatId, threadId || 0, sent?.result?.message_id || 0, tehran.dateStr, bestTriad.u1.user_id, bestTriad.u2.user_id, bestTriad.u3.user_id, bestTriad.score, bestTriad.reason).run();
+    const sent = await sendMessage(token, chatId, triadMsg, { message_thread_id: threadId });
+    const msgId = sent?.result?.message_id || 0;
+    if (msgId > 0) {
+      if (insertedTriadId) {
+        await db.prepare(`UPDATE daily_couples SET message_id = ? WHERE id = ?`).bind(msgId, insertedTriadId).run();
+      } else {
+        await db.prepare(`UPDATE daily_couples SET message_id = ? WHERE chat_id = ? AND topic_id = ? AND ship_date = ? AND reroll_count = 0`).bind(msgId, chatId, threadId || 0, tehran.dateStr).run();
+      }
+    } else if (insertedTriadId && sent?.ok === false) {
+      await db.prepare(`DELETE FROM daily_couples WHERE id = ? AND message_id = 0`).bind(insertedTriadId).run();
+    }
     return;
   }
 
@@ -1179,12 +1448,29 @@ async function handleShippingCommand(chatId, threadId, triggerUser, token, db, i
 
   const coupleMsg = `💘 <b>زوج منتخب امروز گروه:</b>\n${m1} + ${m2} = ❤️${scoreLine}${reasonLine}\n\n⏳ <i>انتخاب زوج بعدی: ${tehran.remainingStr} دیگر</i>`;
 
-  const sent = await sendMessage(token, chatId, coupleMsg, { message_thread_id: threadId });
+  let insertedPairId = null;
+  try {
+    const ins = await db.prepare(`
+      INSERT INTO daily_couples (chat_id, topic_id, message_id, ship_date, user1_id, user2_id, compatibility_score, reason)
+      VALUES (?, ?, 0, ?, ?, ?, ?, ?)
+    `).bind(chatId, threadId || 0, tehran.dateStr, bestPair.u1.user_id, bestPair.u2.user_id, bestPair.score, bestPair.reason).run();
+    insertedPairId = ins?.meta?.last_row_id || null;
+  } catch (e) {
+    if (String(e?.message || e).includes('UNIQUE')) return;
+    throw e;
+  }
 
-  await db.prepare(`
-    INSERT INTO daily_couples (chat_id, topic_id, message_id, ship_date, user1_id, user2_id, compatibility_score, reason)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).bind(chatId, threadId || 0, sent?.result?.message_id || 0, tehran.dateStr, bestPair.u1.user_id, bestPair.u2.user_id, bestPair.score, bestPair.reason).run();
+  const sent = await sendMessage(token, chatId, coupleMsg, { message_thread_id: threadId });
+  const msgId = sent?.result?.message_id || 0;
+  if (msgId > 0) {
+    if (insertedPairId) {
+      await db.prepare(`UPDATE daily_couples SET message_id = ? WHERE id = ?`).bind(msgId, insertedPairId).run();
+    } else {
+      await db.prepare(`UPDATE daily_couples SET message_id = ? WHERE chat_id = ? AND topic_id = ? AND ship_date = ? AND reroll_count = 0`).bind(msgId, chatId, threadId || 0, tehran.dateStr).run();
+    }
+  } else if (insertedPairId && sent?.ok === false) {
+    await db.prepare(`DELETE FROM daily_couples WHERE id = ? AND message_id = 0`).bind(insertedPairId).run();
+  }
 }
 
 function computePairScore(u1, u2) {
@@ -1693,7 +1979,7 @@ async function handleGroupBlockShip(chatId, threadId, msg, token, db) {
       for (const oid of otherIds) {
         await db.prepare(`INSERT OR IGNORE INTO user_ship_blocks (user_id, blocked_user_id) VALUES (?, ?)`).bind(fromId, oid).run();
       }
-      await sendMessage(token, chatId, `🚫 پارتنر این شیپ برای همیشه در لیست مسدودی شما قرار گرفت.`, { message_thread_id: threadId });
+      await sendEphemeralGroupReply(token, chatId, threadId, fromId, `🚫 پارتنر این شیپ برای همیشه در لیست مسدودی شما قرار گرفت.`, { ephemeralMsgId: msg.ephemeral_message_id });
       return;
     }
   }
@@ -1722,12 +2008,56 @@ async function handleGroupBlockShip(chatId, threadId, msg, token, db) {
   }
 
   if (!targetId || targetId === fromId) {
-    await sendMessage(token, chatId, `⚠️ لطفاً روی پیام فرد مورد نظر ریپلای بزنید یا آیدی/یوزرنیم او را بعد از دستور بنویسید (مثلاً <code>/blockship @username</code>).`, { message_thread_id: threadId });
+    await sendEphemeralGroupReply(token, chatId, threadId, fromId, `⚠️ لطفاً روی پیام فرد مورد نظر ریپلای بزنید یا آیدی/یوزرنیم او را بعد از دستور بنویسید (مثلاً <code>/blockship @username</code>).`, { ephemeralMsgId: msg.ephemeral_message_id });
     return;
   }
 
   await db.prepare(`INSERT OR IGNORE INTO user_ship_blocks (user_id, blocked_user_id) VALUES (?, ?)`).bind(fromId, targetId).run();
-  await sendMessage(token, chatId, `🚫 <b>${escapeHtml(targetName)}</b> با موفقیت در لیست مسدودی شیپینگ شما قرار گرفت.`, { message_thread_id: threadId });
+  await sendEphemeralGroupReply(token, chatId, threadId, fromId, `🚫 <b>${escapeHtml(targetName)}</b> با موفقیت در لیست مسدودی شیپینگ شما قرار گرفت.`, { ephemeralMsgId: msg.ephemeral_message_id });
+}
+
+// وضعیت مخفی امروز کاربر در گروه (/myship با پیام مخفی)
+async function handleGroupMyShipEphemeral(chatId, threadId, fromUser, ephemeralMsgId, token, db) {
+  const tehran = getTehranDate();
+  const prof = await db.prepare(`SELECT is_global_opted_out FROM user_profiles WHERE user_id = ?`).bind(fromUser.id).first();
+  const gm = await db.prepare(`SELECT is_opted_out FROM group_members WHERE chat_id = ? AND user_id = ?`).bind(chatId, fromUser.id).first();
+
+  if (prof?.is_global_opted_out || gm?.is_opted_out) {
+    await sendEphemeralGroupReply(token, chatId, threadId, fromUser.id, `⛔ <b>وضعیت مخفی شما:</b> حضور شما در گردونه شیپینگ خاموش است (<code>/noship</code>).\nبرای بازگشت <code>/shipme</code> را ارسال کنید.`, { ephemeralMsgId });
+    return;
+  }
+
+  const couple = await db.prepare(`
+    SELECT dc.*,
+      (SELECT first_name FROM group_members WHERE user_id = dc.user1_id LIMIT 1) as u1_name,
+      (SELECT first_name FROM group_members WHERE user_id = dc.user2_id LIMIT 1) as u2_name,
+      (SELECT first_name FROM group_members WHERE user_id = dc.user3_id LIMIT 1) as u3_name
+    FROM daily_couples dc
+    WHERE dc.chat_id = ? AND dc.ship_date = ? AND dc.reroll_count = 0
+      AND (dc.user1_id = ? OR dc.user2_id = ? OR dc.user3_id = ?)
+    ORDER BY dc.id DESC LIMIT 1
+  `).bind(chatId, tehran.dateStr, fromUser.id, fromUser.id, fromUser.id).first();
+
+  if (!couple) {
+    await sendEphemeralGroupReply(token, chatId, threadId, fromUser.id, `🏹 <b>وضعیت مخفی شما:</b> امروز در این گروه هنوز شیپ نشده‌اید و در گردونه فعال هستید ✅`, { ephemeralMsgId });
+    return;
+  }
+
+  const partners = [];
+  if (couple.user1_id !== fromUser.id) partners.push(escapeHtml(couple.u1_name || 'یار اول'));
+  if (couple.user2_id !== fromUser.id) partners.push(escapeHtml(couple.u2_name || 'یار دوم'));
+  if (couple.user3_id && couple.user3_id !== fromUser.id) partners.push(escapeHtml(couple.u3_name || 'یار سوم'));
+
+  const scorePart = (couple.compatibility_score > 0) ? `\n📊 <b>درصد تفاهم:</b> ${couple.compatibility_score}٪` : '';
+  const reasonPart = couple.reason ? `\n✨ <b>دلیل:</b> ${escapeHtml(couple.reason)}` : '';
+  await sendEphemeralGroupReply(
+    token,
+    chatId,
+    threadId,
+    fromUser.id,
+    `💘 <b>وضعیت مخفی امروز شما در این گروه:</b>\nشما امروز با <b>${partners.join(' و ')}</b> شیپ شده‌اید!${scorePart}${reasonPart}`,
+    { ephemeralMsgId }
+  );
 }
 
 // منوی چندزمانه تاریخچه گروه
@@ -1735,18 +2065,23 @@ async function showShipHistoryMenu(chatId, threadId, token) {
   const text = `📜 <b>تاریخچه زوج‌های گروه جُفت‌چین</b>\nبازه زمانی مورد نظر را انتخاب کنید:`;
   const keyboard = {
     inline_keyboard: [
-      [{ text: '📅 ۷ روز اخیر (هفتگی)', callback_data: `his_${chatId}_7` }, { text: '🗓 ۳۰ روز اخیر (ماهانه)', callback_data: `his_${chatId}_30` }],
-      [{ text: '📆 سال جاری', callback_data: `his_${chatId}_365` }, { text: '🏆 از ابتدا تاکنون (تاریخچه کامل)', callback_data: `his_${chatId}_all` }]
+      [{ text: '📅 ۷ روز اخیر (هفتگی)', callback_data: `his_${chatId}_7_0` }, { text: '🗓 ۳۰ روز اخیر (ماهانه)', callback_data: `his_${chatId}_30_0` }],
+      [{ text: '📆 سال جاری', callback_data: `his_${chatId}_365_0` }, { text: '🏆 از ابتدا تاکنون (تاریخچه کامل)', callback_data: `his_${chatId}_all_0` }]
     ]
   };
   await sendMessage(token, chatId, text, { message_thread_id: threadId, reply_markup: keyboard });
 }
 
-async function renderShipHistoryPeriod(chatId, messageId, targetChatId, period, token, db) {
+async function renderShipHistoryPeriod(chatId, messageId, targetChatId, period, token, db, page = 0) {
+  const pageSize = 10;
+  const safePage = Math.max(0, Number.isFinite(page) ? page : 0);
+  const offset = safePage * pageSize;
+
   let query = `
     SELECT dc.*, 
       (SELECT first_name FROM group_members WHERE user_id = dc.user1_id LIMIT 1) as u1_name,
-      (SELECT first_name FROM group_members WHERE user_id = dc.user2_id LIMIT 1) as u2_name
+      (SELECT first_name FROM group_members WHERE user_id = dc.user2_id LIMIT 1) as u2_name,
+      (SELECT first_name FROM group_members WHERE user_id = dc.user3_id LIMIT 1) as u3_name
     FROM daily_couples dc
     WHERE dc.chat_id = ?
   `;
@@ -1759,23 +2094,39 @@ async function renderShipHistoryPeriod(chatId, messageId, targetChatId, period, 
   } else if (period === '365') {
     query += ` AND dc.created_at >= datetime('now', '-365 days')`;
   }
-  query += ` ORDER BY dc.id DESC LIMIT 10`;
+  query += ` ORDER BY dc.id DESC LIMIT ? OFFSET ?`;
+  params.push(pageSize + 1, offset);
 
   const list = await db.prepare(query).bind(...params).all();
-  const rows = list.results || [];
+  const rawRows = list.results || [];
+  const hasMore = rawRows.length > pageSize;
+  const rows = rawRows.slice(0, pageSize);
 
   if (rows.length === 0) {
     await editMessageText(token, chatId, messageId, `📜 در این بازه زمانی هیچ زوجی ثبت نشده است!`);
     return;
   }
 
-  let text = `📜 <b>تاریخچه زوج‌های برگزیده:</b>\n\n`;
+  let text = `📜 <b>تاریخچه زوج‌های برگزیده${safePage > 0 ? ` (صفحه ${safePage + 1})` : ''}:</b>\n\n`;
   rows.forEach((r, idx) => {
+    const num = offset + idx + 1;
     const scoreStr = (r.compatibility_score !== null && r.compatibility_score !== undefined && r.compatibility_score > 0) ? ` (${r.compatibility_score}٪)` : '';
-    text += `${idx + 1}. <b>${r.u1_name || 'یار اول'}</b> + <b>${r.u2_name || 'یار دوم'}</b> = ❤️${scoreStr}\n   📅 <i>${r.ship_date}</i>\n\n`;
+    const u1 = escapeHtml(r.u1_name || 'یار اول');
+    const u2 = escapeHtml(r.u2_name || 'یار دوم');
+    const u3Part = r.user3_id ? ` + <b>${escapeHtml(r.u3_name || 'یار سوم')}</b>` : '';
+    const heart = r.user3_id ? '💖💖' : '❤️';
+    text += `${num}. <b>${u1}</b> + <b>${u2}</b>${u3Part} = ${heart}${scoreStr}\n   📅 <i>${escapeHtml(r.ship_date || '')}</i>\n\n`;
   });
 
-  await editMessageText(token, chatId, messageId, text);
+  const navRow = [];
+  if (safePage > 0) {
+    navRow.push({ text: '⬅️ صفحه قبل', callback_data: `his_${targetChatId}_${period}_${safePage - 1}` });
+  }
+  if (hasMore) {
+    navRow.push({ text: 'صفحه بعد ➡️', callback_data: `his_${targetChatId}_${period}_${safePage + 1}` });
+  }
+  const replyMarkup = navRow.length > 0 ? { inline_keyboard: [navRow] } : undefined;
+  await editMessageText(token, chatId, messageId, text, replyMarkup ? { reply_markup: replyMarkup } : {});
 }
 
 async function handleGroupPromote(chatId, threadId, msg, token, db) {
@@ -1907,8 +2258,8 @@ async function renderPairStatusCard(chatId, user, targetId, targetNameHint, toke
     `👇 <i>با دکمه‌های زیر می‌توانید همان لحظه امکان شیپ شدن یا نشدن با این فرد را تایید یا تغییر دهید:</i>`;
 
   const actionBtn = isBlockedByMe
-    ? { text: '✅ تایید اجازه شیپ دوباره (حذف از لیست سیاه)', callback_data: `pair_unblock_${targetId}` }
-    : { text: '🚫 مسدود کردن (با این فرد شیپ نشوم)', callback_data: `pair_block_${targetId}` };
+    ? { text: '✅ تایید اجازه شیپ دوباره (حذف از لیست سیاه)', callback_data: `pair_unblock_${targetId}`, style: 'success' }
+    : { text: '🚫 مسدود کردن (با این فرد شیپ نشوم)', callback_data: `pair_block_${targetId}`, style: 'danger' };
 
   const keyboard = {
     inline_keyboard: [
@@ -1927,7 +2278,19 @@ async function renderPairStatusCard(chatId, user, targetId, targetNameHint, toke
 
 // منوی کامل پروفایل در پیوی
 async function showBlockShipMenu(chatId, user, token, db, editMessageId = null) {
-  const blocks = await db.prepare(`SELECT blocked_user_id FROM user_ship_blocks WHERE user_id = ?`).bind(user.id).all();
+  const blocks = await db.prepare(`
+    SELECT b.blocked_user_id,
+      COALESCE(
+        (SELECT first_name FROM group_members gm WHERE gm.user_id = b.blocked_user_id LIMIT 1),
+        (SELECT first_name FROM user_profiles up WHERE up.user_id = b.blocked_user_id LIMIT 1)
+      ) AS first_name,
+      COALESCE(
+        (SELECT username FROM group_members gm WHERE gm.user_id = b.blocked_user_id LIMIT 1),
+        (SELECT username FROM user_profiles up WHERE up.user_id = b.blocked_user_id LIMIT 1)
+      ) AS username
+    FROM user_ship_blocks b
+    WHERE b.user_id = ?
+  `).bind(user.id).all();
   const list = blocks.results || [];
 
   let text = `🚫 <b>لیست سیاه شیپ و مدیریت افراد:</b>\n\n` +
@@ -1942,10 +2305,9 @@ async function showBlockShipMenu(chatId, user, token, db, editMessageId = null) 
 
     const maxShow = Math.min(list.length, 40);
     for (let i = 0; i < maxShow; i++) {
-      const bId = list[i].blocked_user_id;
-      const mem = await db.prepare(`SELECT first_name, username FROM group_members WHERE user_id = ? LIMIT 1`).bind(bId).first();
-      const prof = mem || await db.prepare(`SELECT first_name, username FROM user_profiles WHERE user_id = ? LIMIT 1`).bind(bId).first();
-      const rawName = prof?.first_name || (prof?.username ? `@${prof.username}` : `کاربر ${bId}`);
+      const row = list[i];
+      const bId = row.blocked_user_id;
+      const rawName = row.first_name || (row.username ? `@${row.username}` : `کاربر ${bId}`);
       const shortName = rawName.length > 14 ? rawName.slice(0, 12) + '…' : rawName;
       inlineKeyboard.push([
         { text: `❌ حذف ${shortName} (شیپ دوباره)`, callback_data: `unblock_ship_${bId}` }
@@ -1956,7 +2318,7 @@ async function showBlockShipMenu(chatId, user, token, db, editMessageId = null) 
     }
 
     inlineKeyboard.push([
-      { text: '🗑️ پاک‌سازی کامل لیست', callback_data: 'clear_all_blocks' }
+      { text: '🗑️ پاک‌سازی کامل لیست', callback_data: 'clear_all_blocks', style: 'danger' }
     ]);
   }
 
@@ -2035,9 +2397,10 @@ async function showUserProfileMenu(chatId, user, token, db) {
       [{ text: '📐 ترجیح اختلاف سنی', callback_data: 'step_age_diff' }],
       [{ text: '🗺 محدوده فاصله مکانی مجاز', callback_data: 'step_distance' }],
       [{ text: '⛓ نقش‌های مکمل (BDSM)', callback_data: 'step_bdsm' }],
-      [{ text: profile.is_global_opted_out ? '🔴 حضور در شیپینگ: غیرفعال (فعال‌سازی)' : '🟢 حضور در شیپینگ: فعال (غیرفعال‌سازی)', callback_data: 'toggle_global_optout' }],
+      [{ text: profile.is_global_opted_out ? '🔴 حضور در شیپینگ: غیرفعال (فعال‌سازی)' : '🟢 حضور در شیپینگ: فعال (غیرفعال‌سازی)', callback_data: 'toggle_global_optout', style: profile.is_global_opted_out ? 'success' : 'danger' }],
       [{ text: '🚫 لیست سیاه شیپ', callback_data: 'block_ship_menu' }],
       [{ text: '💘 شیپ مستقیم در پیوی (بدون گروه)', callback_data: 'direct_ship_menu' }],
+      [{ text: '🪪 کارت گرافیکی شناسنامه من (ویجت)', callback_data: 'show_profile_widget', style: 'primary' }],
       [{ text: '🔍 کشف گروه‌های جدید 🎲', callback_data: 'explore_groups' }, { text: '📊 وضعیت امروز من', callback_data: 'my_status' }]
     ]
   };
@@ -2079,12 +2442,15 @@ async function handleCallbackQuery(cb, token, db) {
       ON CONFLICT(user_id) DO UPDATE SET onboarding_step = 'waiting_block_target';
     `).bind(user.id, user.first_name || '', user.username || null).run();
     await answerCallback(token, cb.id);
-    const cancelKeyboard = {
-      inline_keyboard: [
-        [{ text: '🔙 انصراف', callback_data: 'block_ship_menu' }]
-      ]
+    const pickerKeyboard = {
+      keyboard: [
+        [{ text: '👥 انتخاب فرد از لیست تلگرام', request_users: { request_id: 1, user_is_bot: false, max_quantity: 1, request_name: true, request_username: true }, style: 'primary' }],
+        [{ text: '❌ انصراف' }]
+      ],
+      resize_keyboard: true,
+      one_time_keyboard: true
     };
-    await sendMessage(token, chatId, `🚫 <b>افزودن به لیست سیاه شیپینگ:</b>\n\nبرای اینکه کاربری هرگز در هیچ گروهی با شما شیپ نشود، یکی از روش‌های زیر را انجام دهید:\n\n۱. <b>یک پیام از آن شخص را به اینجا فوروارد (Forward) کنید.</b>\n۲. یا <b>آیدی کاربری او (@username)</b> را بفرستید.\n۳. یا <b>آیدی عددی (User ID)</b> او را بفرستید.\n\n<i>برای لغو می‌توانید /cancel را بفرستید یا دکمه زیر را لمس کنید.</i>`, { reply_markup: cancelKeyboard });
+    await sendMessage(token, chatId, `🚫 <b>افزودن به لیست سیاه شیپینگ:</b>\n\nبرای اینکه کاربری هرگز در هیچ گروهی با شما شیپ نشود، یکی از روش‌های زیر را انجام دهید:\n\n۱. دکمه <b>«👥 انتخاب فرد از لیست تلگرام»</b> زیر کیبورد را بزنید (حتی اگر فورواردش بسته باشد!).\n۲. یا <b>یک پیام از آن شخص را فوروارد (Forward) کنید.</b>\n۳. یا <b>آیدی کاربری (@username)</b> / <b>آیدی عددی</b> او را بفرستید.\n\n<i>برای لغو می‌توانید /cancel را بفرستید.</i>`, { reply_markup: pickerKeyboard });
     return;
   }
 
@@ -2094,12 +2460,15 @@ async function handleCallbackQuery(cb, token, db) {
       ON CONFLICT(user_id) DO UPDATE SET onboarding_step = 'waiting_manage_target';
     `).bind(user.id, user.first_name || '', user.username || null).run();
     await answerCallback(token, cb.id);
-    const cancelKeyboard = {
-      inline_keyboard: [
-        [{ text: '🔙 انصراف', callback_data: 'block_ship_menu' }]
-      ]
+    const pickerKeyboard = {
+      keyboard: [
+        [{ text: '👥 انتخاب فرد از لیست تلگرام', request_users: { request_id: 2, user_is_bot: false, max_quantity: 1, request_name: true, request_username: true }, style: 'primary' }],
+        [{ text: '❌ انصراف' }]
+      ],
+      resize_keyboard: true,
+      one_time_keyboard: true
     };
-    await sendMessage(token, chatId, `🔍 <b>بررسی و تایید وضعیت شیپ با یک فرد:</b>\n\nبرای اینکه ببینید وضعیت شیپ شدن شما با یک شخص چیست و همان لحظه اجازه <b>شیپ شدن دوباره</b> یا <b>مسدودسازی</b> او را تایید کنید:\n\n۱. <b>یک پیام از آن شخص را به اینجا فوروارد (Forward) کنید.</b>\n۲. یا <b>آیدی کاربری او (@username)</b> را بفرستید.\n۳. یا <b>آیدی عددی (User ID)</b> او را بفرستید.\n\n<i>برای لغو می‌توانید /cancel را بفرستید یا دکمه زیر را لمس کنید.</i>`, { reply_markup: cancelKeyboard });
+    await sendMessage(token, chatId, `🔍 <b>بررسی و تایید وضعیت شیپ با یک فرد:</b>\n\nبرای اینکه ببینید وضعیت شیپ شدن شما با یک شخص چیست و همان لحظه اجازه <b>شیپ شدن دوباره</b> یا <b>مسدودسازی</b> او را تایید کنید:\n\n۱. دکمه <b>«👥 انتخاب فرد از لیست تلگرام»</b> زیر کیبورد را بزنید.\n۲. یا <b>یک پیام از آن شخص را فوروارد (Forward) کنید.</b>\n۳. یا <b>آیدی کاربری (@username)</b> / <b>آیدی عددی</b> او را بفرستید.\n\n<i>برای لغو می‌توانید /cancel را بفرستید.</i>`, { reply_markup: pickerKeyboard });
     return;
   }
 
@@ -2145,8 +2514,9 @@ async function handleCallbackQuery(cb, token, db) {
     const parts = data.split('_');
     const targetChat = parts[1];
     const period = parts[2];
+    const page = parseInt(parts[3] || '0', 10);
     await answerCallback(token, cb.id);
-    await renderShipHistoryPeriod(chatId, messageId, targetChat, period, token, db);
+    await renderShipHistoryPeriod(chatId, messageId, targetChat, period, token, db, page);
     return;
   }
 
@@ -2467,6 +2837,9 @@ async function handleCallbackQuery(cb, token, db) {
     `).bind(user.id, newActive).run();
     await answerCallback(token, cb.id, newActive ? 'شیپ مستقیم فعال شد! ✅' : 'شیپ مستقیم غیرفعال شد. ❌');
     await renderDirectShipMenu(chatId, messageId, user, token, db);
+    if (newActive === 1) {
+      await tryAutoDirectMatchFor(chatId, user, token, db, { notifyOnEmpty: false });
+    }
     return;
   }
 
@@ -2508,6 +2881,12 @@ async function handleCallbackQuery(cb, token, db) {
   if (data === 'my_status') {
     await answerCallback(token, cb.id);
     await showUserStatus(chatId, user.id, token, db);
+    return;
+  }
+
+  if (data === 'show_profile_widget') {
+    await answerCallback(token, cb.id);
+    await sendProfileWidgetCard(chatId, user, token, db);
     return;
   }
 
@@ -2590,10 +2969,10 @@ async function renderDirectShipMenu(chatId, messageId, user, token, db) {
   const text = `💘 <b>شیپ مستقیم در پیوی (بدون نیاز به گروه)</b>\n\nبا فعال کردن این بخش، کیوپید شما را با سایر کاربران ربات در سراسر ایران که با شما تفاهم دارند مچ می‌کند!\n\n⚙️ <b>وضعیت فعال‌سازی:</b> ${isActive ? 'فعال ✅' : 'غیرفعال ❌'}\n👤 <b>اشتراک آیدی کاربری:</b> ${shareUser ? 'نمایش به پارتنر ✅' : 'مخفی ❌'}\n🔗 <b>لینک گروه مشترک:</b> ${groupLink}\n\n<i>برای حفظ حریم خصوصی، آیدی شما فقط در صورت اجازه خودتان به پارتنر نشان داده می‌شود.</i>`;
 
   const buttons = [
-    [{ text: isActive ? '❌ غیرفعال‌سازی شیپ مستقیم' : '✅ فعال‌سازی شیپ مستقیم', callback_data: 'toggle_direct_active' }],
+    [{ text: isActive ? '❌ غیرفعال‌سازی شیپ مستقیم' : '✅ فعال‌سازی شیپ مستقیم', callback_data: 'toggle_direct_active', style: isActive ? 'danger' : 'success' }],
     [{ text: shareUser ? '👤 مخفی کردن آیدی من' : '👤 اشتراک‌گذاری آیدی من با پارتنر', callback_data: 'toggle_direct_user' }],
     [{ text: '🔗 ثبت / ویرایش لینک گروه من', callback_data: 'set_direct_group_link' }],
-    [{ text: '🎲 جستجوی پارتنر و شیپ فوری در پیوی', callback_data: 'request_direct_match' }],
+    [{ text: '🎲 جستجوی پارتنر و شیپ فوری در پیوی', callback_data: 'request_direct_match', style: 'primary' }],
     [{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'main_menu' }]
   ];
 
@@ -2601,19 +2980,41 @@ async function renderDirectShipMenu(chatId, messageId, user, token, db) {
 }
 
 async function handleDirectMatchRequest(chatId, user, token, db) {
+  return await tryAutoDirectMatchFor(chatId, user, token, db, { notifyOnEmpty: true });
+}
+
+async function tryAutoDirectMatchFor(chatId, user, token, db, { notifyOnEmpty = false } = {}) {
   const myProfile = await db.prepare(`SELECT * FROM user_profiles WHERE user_id = ?`).bind(user.id).first();
   if (myProfile?.is_global_opted_out) {
-    await sendMessage(token, chatId, `⛔ <b>حضور شما در شیپینگ با <code>/noship</code> خاموش است!</b>\nبرای استفاده از شیپ مستقیم، ابتدا دستور <code>/shipme</code> را بفرستید یا در منوی پروفایل حضور خود را فعال کنید.`);
-    return;
+    if (notifyOnEmpty) {
+      await sendMessage(token, chatId, `⛔ <b>حضور شما در شیپینگ با <code>/noship</code> خاموش است!</b>\nبرای استفاده از شیپ مستقیم، ابتدا دستور <code>/shipme</code> را بفرستید یا در منوی پروفایل حضور خود را فعال کنید.`);
+    }
+    return false;
   }
   if (!myProfile || !myProfile.birth_year || !myProfile.city) {
-    await sendMessage(token, chatId, `⚠️ لطفاً ابتدا در منوی پروفایل، حداقل <b>سال تولد</b> و <b>شهر</b> خود را تکمیل کنید تا کیوپید بتواند بهترین پارتنر را برای شما پیدا کند.`);
-    return;
+    if (notifyOnEmpty) {
+      await sendMessage(token, chatId, `⚠️ لطفاً ابتدا در منوی پروفایل، حداقل <b>سال تولد</b> و <b>شهر</b> خود را تکمیل کنید تا کیوپید بتواند بهترین پارتنر را برای شما پیدا کند.`);
+    }
+    return false;
   }
 
-  const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-  const bannedSet = new Set(safeJsonArray(banSetting?.value));
-  if (bannedSet.has(user.id)) return;
+  const bannedSet = await getBannedUsersSet(db);
+  if (bannedSet.has(user.id)) return false;
+
+  const myDirect = await db.prepare(`SELECT * FROM direct_ship_pool WHERE user_id = ?`).bind(user.id).first();
+  if (!notifyOnEmpty && !myDirect?.is_active) return false;
+
+  // جلوگیری از اسپم شدن مچ مستقیم برای خودِ کاربر یا طرف مقابل (حداقل ۶ ساعت فاصله در حالت خودکار، ۲ دقیقه در جستجوی دستی)
+  if (myDirect?.last_matched_at) {
+    const lastMs = Date.parse(String(myDirect.last_matched_at).replace(' ', 'T') + (String(myDirect.last_matched_at).includes('Z') ? '' : 'Z'));
+    const cooldownMs = notifyOnEmpty ? (2 * 60 * 1000) : (6 * 60 * 60 * 1000);
+    if (Number.isFinite(lastMs) && (Date.now() - lastMs) < cooldownMs) {
+      if (notifyOnEmpty) {
+        await sendMessage(token, chatId, `⏳ <b>لطفاً کمی صبر کنید!</b>\nشما همین تازگی در شیپ مستقیم پارتنر دریافت کرده‌اید؛ ۲ دقیقه دیگر دوباره امتحان کنید.`);
+      }
+      return false;
+    }
+  }
 
   const blocks = await db.prepare(`SELECT user_id, blocked_user_id FROM user_ship_blocks WHERE user_id = ? OR blocked_user_id = ?`).bind(user.id, user.id).all();
   const blockedPartnerSet = new Set();
@@ -2625,46 +3026,61 @@ async function handleDirectMatchRequest(chatId, user, token, db) {
     SELECT dp.*, up.*
     FROM direct_ship_pool dp
     JOIN user_profiles up ON dp.user_id = up.user_id
-    WHERE dp.is_active = 1 AND dp.user_id != ? AND (up.is_global_opted_out IS NULL OR up.is_global_opted_out = 0)
+    WHERE dp.is_active = 1 AND dp.user_id != ?
+      AND (up.is_global_opted_out IS NULL OR up.is_global_opted_out = 0)
+      AND (dp.last_matched_at IS NULL OR dp.last_matched_at <= datetime('now', '-6 hours'))
     LIMIT 100
   `).bind(user.id).all();
 
-  const rawList = (candidates.results || []).filter(c => !bannedSet.has(c.user_id) && !blockedPartnerSet.has(c.user_id));
+  const rawList = (candidates.results || []).filter(c =>
+    !bannedSet.has(c.user_id) &&
+    !blockedPartnerSet.has(c.user_id) &&
+    c.birth_year && c.city
+  );
 
-  let best = null;
-  let maxScore = -1;
-  let bestDisplayScore = null;
+  const ranked = [];
   for (const c of rawList) {
     const s = computePairScore(myProfile, c);
     if (s.score === 0) continue;
     const rankScore = (s.score === null || s.score === undefined) ? 1 : s.score;
-    if (rankScore > maxScore) {
-      maxScore = rankScore;
-      best = c;
-      bestDisplayScore = s.score;
-    }
+    ranked.push({ candidate: c, rankScore, displayScore: s.score });
   }
+  ranked.sort((a, b) => b.rankScore - a.rankScore);
 
-  if (!best) {
-    await sendMessage(token, chatId, `🏹 <b>در حال حاضر پارتنر سازگار آزادی در صف شیپ مستقیم نیست!</b>\nسیستم فعال است و به محض ورود پارتنری متناسب با معیارهای شما، کیوپید پیامی برای هر دوی شما در پیوی ارسال خواهد کرد. ✨`);
-    return;
-  }
-
-  const myDirect = await db.prepare(`SELECT * FROM direct_ship_pool WHERE user_id = ?`).bind(user.id).first();
-  const partnerDirect = best;
-
-  const partnerContact = partnerDirect.share_username && best.username ? `@${best.username}` : 'مخفی به انتخاب کاربر';
-  const myContact = myDirect?.share_username && user.username ? `@${user.username}` : 'مخفی به انتخاب کاربر';
-
-  const groupInfo = partnerDirect.shared_group_link ? `\n🔗 <b>لینک گروه پیشنهادی پارتنر:</b> ${escapeHtml(partnerDirect.shared_group_link)}` : '';
-  const scoreRowForDirect = (bestDisplayScore !== null && bestDisplayScore > 0) ? `\n📊 <b>درصد تفاهم:</b> ${bestDisplayScore}٪` : '';
-
-  const msgForMe = `💘 <b>پارتنر منتخب کیوپید در شیپ مستقیم پیوی!</b>\n\n👤 <b>نام پارتنر:</b> ${escapeHtml(best.first_name || 'کاربر')}\n📍 <b>محل سکونت:</b> ${escapeHtml(best.province || '')} - ${escapeHtml(best.city || '')}\n🎂 <b>سن تقریبی:</b> ${getShamsiDetails().year - (best.birth_year || 1380)} ساله${scoreRowForDirect}\n💬 <b>ارتباط:</b> ${escapeHtml(partnerContact)}${groupInfo}\n\n<i>امیدواریم گفتگوی فوق‌العاده‌ای داشته باشید! ✨</i>`;
-  await sendMessage(token, chatId, msgForMe);
-
+  const myExactAge = calculateExactAge(myProfile.birth_year, myProfile.birth_month, myProfile.birth_day) ?? (getShamsiDetails().year - myProfile.birth_year);
+  const myContact = myDirect?.share_username && (user.username || myProfile.username) ? `@${user.username || myProfile.username}` : 'مخفی به انتخاب کاربر';
   const myGroupInfo = myDirect?.shared_group_link ? `\n🔗 <b>لینک گروه پیشنهادی پارتنر:</b> ${escapeHtml(myDirect.shared_group_link)}` : '';
-  const msgForPartner = `💘 <b>پارتنر منتخب کیوپید در شیپ مستقیم پیوی!</b>\n\n👤 <b>نام پارتنر:</b> ${escapeHtml(user.first_name || 'کاربر')}\n📍 <b>محل سکونت:</b> ${escapeHtml(myProfile.province || '')} - ${escapeHtml(myProfile.city || '')}\n🎂 <b>سن تقریبی:</b> ${getShamsiDetails().year - myProfile.birth_year} ساله${scoreRowForDirect}\n💬 <b>ارتباط:</b> ${escapeHtml(myContact)}${myGroupInfo}\n\n<i>امیدواریم گفتگوی فوق‌العاده‌ای داشته باشید! ✨</i>`;
-  await sendMessage(token, best.user_id, msgForPartner);
+
+  for (const item of ranked) {
+    const best = item.candidate;
+    const scoreRowForDirect = (item.displayScore !== null && item.displayScore > 0) ? `\n📊 <b>درصد تفاهم:</b> ${item.displayScore}٪` : '';
+    const msgForPartner = `💘 <b>پارتنر منتخب کیوپید در شیپ مستقیم پیوی!</b>\n\n👤 <b>نام پارتنر:</b> ${escapeHtml(user.first_name || myProfile.first_name || 'کاربر')}\n📍 <b>محل سکونت:</b> ${escapeHtml(myProfile.province || '')} - ${escapeHtml(myProfile.city || '')}\n🎂 <b>سن دقیق:</b> ${myExactAge} ساله${scoreRowForDirect}\n💬 <b>ارتباط:</b> ${escapeHtml(myContact)}${myGroupInfo}\n\n<i>امیدواریم گفتگوی فوق‌العاده‌ای داشته باشید! ✨</i>`;
+
+    // ابتدا ارسال به پارتنر تا اگر ربات را بلاک کرده بود، به کاربر اشتباهاً مچ موفق اعلام نشود
+    const partnerSend = await sendMessage(token, best.user_id, msgForPartner);
+    if (partnerSend && partnerSend.ok === false && isBotBlockedError(partnerSend)) {
+      await db.prepare(`UPDATE direct_ship_pool SET is_active = 0 WHERE user_id = ?`).bind(best.user_id).run();
+      continue;
+    }
+
+    const partnerContact = best.share_username && best.username ? `@${best.username}` : 'مخفی به انتخاب کاربر';
+    const groupInfo = best.shared_group_link ? `\n🔗 <b>لینک گروه پیشنهادی پارتنر:</b> ${escapeHtml(best.shared_group_link)}` : '';
+    const bestExactAge = calculateExactAge(best.birth_year, best.birth_month, best.birth_day) ?? (getShamsiDetails().year - (best.birth_year || 1380));
+    const msgForMe = `💘 <b>پارتنر منتخب کیوپید در شیپ مستقیم پیوی!</b>\n\n👤 <b>نام پارتنر:</b> ${escapeHtml(best.first_name || 'کاربر')}\n📍 <b>محل سکونت:</b> ${escapeHtml(best.province || '')} - ${escapeHtml(best.city || '')}\n🎂 <b>سن دقیق:</b> ${bestExactAge} ساله${scoreRowForDirect}\n💬 <b>ارتباط:</b> ${escapeHtml(partnerContact)}${groupInfo}\n\n<i>امیدواریم گفتگوی فوق‌العاده‌ای داشته باشید! ✨</i>`;
+    await sendMessage(token, chatId, msgForMe);
+
+    await db.prepare(`
+      INSERT INTO direct_ship_pool (user_id, is_active, last_matched_at) VALUES (?, 1, CURRENT_TIMESTAMP)
+      ON CONFLICT(user_id) DO UPDATE SET last_matched_at = CURRENT_TIMESTAMP;
+    `).bind(user.id).run();
+    await db.prepare(`UPDATE direct_ship_pool SET last_matched_at = CURRENT_TIMESTAMP WHERE user_id = ?`).bind(best.user_id).run();
+    return true;
+  }
+
+  if (notifyOnEmpty) {
+    await sendMessage(token, chatId, `🏹 <b>در حال حاضر پارتنر سازگار آزادی در صف شیپ مستقیم نیست!</b>\nسیستم فعال است و به محض ورود پارتنری متناسب با معیارهای شما، کیوپید پیامی برای هر دوی شما در پیوی ارسال خواهد کرد. ✨`);
+  }
+  return false;
 }
 
 // ورودی متن آزاد با مدیریت خطای حرفه‌ای
@@ -2675,9 +3091,9 @@ async function handlePrivateTextInput(chatId, user, text, msg, token, db) {
 
   // پردازش افزودن به لیست سیاه یا بررسی/تایید وضعیت شیپ با یک فرد در پیوی
   if (step === 'waiting_block_target' || step === 'waiting_manage_target') {
-    if (text === '/cancel') {
+    if (text === '/cancel' || text === '❌ انصراف') {
       await db.prepare(`UPDATE user_profiles SET onboarding_step = 'done' WHERE user_id = ?`).bind(user.id).run();
-      await sendMessage(token, chatId, `عملیات لغو شد.`);
+      await sendMessage(token, chatId, `عملیات لغو شد.`, { reply_markup: { remove_keyboard: true } });
       await showBlockShipMenu(chatId, user, token, db);
       return;
     }
@@ -2685,19 +3101,19 @@ async function handlePrivateTextInput(chatId, user, text, msg, token, db) {
     const res = await resolvePrivateTargetUser(text, msg, db, false);
 
     if (res.status === 'hidden_forward') {
-      await sendMessage(token, chatId, `⚠️ <b>تنظیمات فوروارد این کاربر خصوصی است:</b>\nتلگرام به دلیل تنظیمات حریم خصوصی این شخص، آیدی او را در فوروارد پنهان کرده است.\nلطفاً <b>آیدی کاربری (@username)</b> یا <b>آیدی عددی</b> او را تایپ و ارسال کنید.`);
+      await sendMessage(token, chatId, `⚠️ <b>تنظیمات فوروارد این کاربر خصوصی است:</b>\nتلگرام به دلیل تنظیمات حریم خصوصی این شخص، آیدی او را در فوروارد پنهان کرده است.\nلطفاً از دکمه <b>«👥 انتخاب فرد از لیست تلگرام»</b> زیر کیبورد استفاده کنید یا <b>آیدی کاربری (@username)</b> / <b>آیدی عددی</b> او را بفرستید.`);
       return;
     }
     if (res.status === 'bot') {
-      await sendMessage(token, chatId, `🤖 این پیام متعلق به یک ربات یا کانال سیستمی است؛ لطفاً پیام یک کاربر واقعی را فوروارد کنید یا آیدی/یوزرنیم او را بفرستید.`);
+      await sendMessage(token, chatId, `🤖 این پیام متعلق به یک ربات یا کانال سیستمی است؛ لطفاً پیام یک کاربر واقعی را فوروارد کنید یا از لیست انتخاب کنید.`);
       return;
     }
     if (res.status === 'username_not_found') {
-      await sendMessage(token, chatId, `❌ کاربری با یوزرنیم <b>@${escapeHtml(res.username)}</b> در دیتابیس گروه‌ها یا ربات یافت نشد!\nاگر آیدی عددی او را دارید یا می‌توانید پیامی از او فوروارد کنید، لطفاً آن را بفرستید.`);
+      await sendMessage(token, chatId, `❌ کاربری با یوزرنیم <b>@${escapeHtml(res.username)}</b> در دیتابیس گروه‌ها یا ربات یافت نشد!\nاگر آیدی عددی او را دارید بفرستید یا از دکمه <b>«👥 انتخاب فرد از لیست تلگرام»</b> استفاده کنید.`);
       return;
     }
     if (res.status !== 'found') {
-      await sendMessage(token, chatId, `❌ <b>ورودی نامعتبر است!</b>\nلطفاً یا پیامی از کاربر را فوروارد کنید، یا آیدی عددی/یوزرنیم او را بفرستید.`);
+      await sendMessage(token, chatId, `❌ <b>ورودی نامعتبر است!</b>\nلطفاً از دکمه زیر کیبورد فرد را انتخاب کنید، پیامی از او فوروارد کنید، یا آیدی عددی/یوزرنیم او را بفرستید.`);
       return;
     }
     if (res.targetId === user.id) {
@@ -2706,6 +3122,7 @@ async function handlePrivateTextInput(chatId, user, text, msg, token, db) {
     }
 
     await db.prepare(`UPDATE user_profiles SET onboarding_step = 'done' WHERE user_id = ?`).bind(user.id).run();
+    await sendMessage(token, chatId, `✅ کاربر شناسایی شد.`, { reply_markup: { remove_keyboard: true } });
 
     if (step === 'waiting_manage_target') {
       await renderPairStatusCard(chatId, user, res.targetId, res.targetName, token, db);
@@ -2856,33 +3273,67 @@ async function handlePrivateTextInput(chatId, user, text, msg, token, db) {
     }
   }
 
-  // ۴. جستجوی نام شهر در دیتابیس ۱۶۷۲ شهر
-  const cleanCity = text.trim().replace(/ي/g, "ی").replace(/ك/g, "ک");
-  const matched = await db.prepare(`
-    SELECT * FROM iran_cities 
-    WHERE city = ? OR city LIKE ? OR ? LIKE ('%' || city || '%')
-    ORDER BY LENGTH(city) ASC LIMIT 1
-  `).bind(cleanCity, cleanCity, cleanCity).first();
+  // ۴. جستجوی دقیق و اولویت‌دار نام شهر در دیتابیس ۱۴۶۰ شهر (رفع باگ شهرهای کوتاه مثل نور/ری/مود)
+  const cleanCity = text.trim()
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .trim();
+  const compactCity = cleanCity.replace(/\s+/g, '');
+
+  let matched = null;
+  if (cleanCity.length >= 2 && cleanCity.length <= 40) {
+    matched = await db.prepare(`SELECT * FROM iran_cities WHERE city = ? LIMIT 1`).bind(cleanCity).first();
+    if (!matched) {
+      matched = await db.prepare(`SELECT * FROM iran_cities WHERE REPLACE(city, ' ', '') = ? LIMIT 1`).bind(compactCity).first();
+    }
+    if (!matched && cleanCity.length >= 3) {
+      matched = await db.prepare(`SELECT * FROM iran_cities WHERE city LIKE ? ORDER BY LENGTH(city) ASC LIMIT 1`).bind(`${cleanCity}%`).first();
+    }
+    if (!matched && step === 'waiting_city' && cleanCity.length >= 3) {
+      matched = await db.prepare(`SELECT * FROM iran_cities WHERE city LIKE ? ORDER BY LENGTH(city) ASC LIMIT 1`).bind(`%${cleanCity}%`).first();
+    }
+  }
 
   if (matched) {
     await db.prepare(`UPDATE user_profiles SET province = ?, city = ?, city_lat = ?, city_lon = ?, onboarding_step = 'done' WHERE user_id = ?`).bind(matched.province, matched.city, matched.lat, matched.lon, user.id).run();
-    await sendMessage(token, chatId, `📍 شهر <b>${matched.city}</b> (استان ${matched.province}) با موفقیت شناسایی و ثبت شد! ✅`);
+    await sendMessage(token, chatId, `📍 شهر <b>${escapeHtml(matched.city)}</b> (استان ${escapeHtml(matched.province)}) با موفقیت شناسایی و ثبت شد! ✅`);
     await showUserProfileMenu(chatId, user, token, db);
+    await tryAutoDirectMatchFor(chatId, user, token, db, { notifyOnEmpty: false });
     return;
   }
 
-  // اگر مستقیم عدد سال فرستاد
-  const directYear = norm.match(/^(13\d{2}|14\d{2})/);
+  // اگر مستقیم عدد ۴ رقمی سال فرستاد
+  const directYear = norm.trim().match(/^(13\d{2}|14\d{2})$/);
   if (directYear) {
     const y = parseInt(directYear[1], 10);
     const shamsi = getShamsiDetails();
     const age = shamsi.year - y;
     if (age >= 10 && age <= 110) {
-      await db.prepare(`UPDATE user_profiles SET birth_year = ?, onboarding_step = 'done' WHERE user_id = ?`).bind(y, user.id).run();
+      await db.prepare(`UPDATE user_profiles SET birth_year = ?, birth_month = NULL, birth_day = NULL, onboarding_step = 'done' WHERE user_id = ?`).bind(y, user.id).run();
       await sendMessage(token, chatId, `🎂 سال تولد شما <b>${y}</b> (${age} ساله) ثبت شد! ✅`);
       await showUserProfileMenu(chatId, user, token, db);
+      await tryAutoDirectMatchFor(chatId, user, token, db, { notifyOnEmpty: false });
       return;
     }
+  }
+
+  // اگر کاربر در پیوی چت معمولی کرد (بدون اینکه منتظر ورود شهر باشد)، به جای خطای شهر راهنمای دوستانه بده
+  const looksConversational = step !== 'waiting_city' && (
+    cleanCity.split(' ').length >= 3 ||
+    /[؟?!،.]/.test(cleanCity) ||
+    cleanCity.length > 25 ||
+    /^(سلام|درود|ممنون|مرسی|خوبی|چطوری|مچکرم|تشکر|باشه|اوکی|ok|hi|hello)/i.test(cleanCity)
+  );
+
+  if (looksConversational) {
+    await sendMessage(
+      token,
+      chatId,
+      `💬 <b>متوجه منظورت نشدم!</b>\n\n• اگر می‌خواهی <b>شهرت</b> را ثبت کنی، فقط نام شهر را بنویس (یا از دکمه استان‌ها انتخاب کن).\n• اگر می‌خواهی <b>وضعیت شیپ با یک نفر</b> را ببینی، پیامش را فوروارد کن یا <code>@username</code> / آیدی عددی او را بفرست.\n• برای دیدن منو دستور <code>/profile</code> را بزن.`
+    );
+    return;
   }
 
   // پیام خطای عدم یافتن شهر
@@ -2892,7 +3343,7 @@ async function handlePrivateTextInput(chatId, user, text, msg, token, db) {
       [{ text: '🔙 بازگشت به منوی پروفایل', callback_data: 'main_menu' }]
     ]
   };
-  await sendMessage(token, chatId, `❌ <b>متأسفانه شهر «${text}» در دیتابیس ۱۶۷۲ شهر ایران پیدا نشد!</b>\n\n💡 <b>راهنما:</b>\n۱. لطفاً املای صحیح نام شهر را بنویسید (مثلاً: کازرون، نیشابور، کرج، لاهیجان).\n۲. یا با دکمه زیر استان خود را انتخاب کنید تا لیست شهرهایش را ببینید:`, { reply_markup: errKeyboard });
+  await sendMessage(token, chatId, `❌ <b>متأسفانه شهر «${escapeHtml(text)}» در دیتابیس ۱۴۶۰ شهر ایران پیدا نشد!</b>\n\n💡 <b>راهنما:</b>\n۱. لطفاً املای صحیح نام شهر را بنویسید (مثلاً: کازرون، نیشابور، کرج، لاهیجان).\n۲. یا با دکمه زیر استان خود را انتخاب کنید تا لیست شهرهایش را ببینید:`, { reply_markup: errKeyboard });
 }
 
 async function showGroupDirectory(chatId, token, db) {
@@ -2908,9 +3359,12 @@ async function showGroupDirectory(chatId, token, db) {
   const buttons = [];
 
   groups.forEach((g, idx) => {
-    text += `${idx + 1}. <b>${g.title}</b>\n   👥 اعضا: ${g.member_count} نفر\n   💬 ${g.description || ''}\n\n`;
+    const safeTitle = escapeHtml(g.title || 'گروه');
+    const safeDesc = escapeHtml(g.description || '');
+    text += `${idx + 1}. <b>${safeTitle}</b>\n   👥 اعضا: ${g.member_count} نفر\n   💬 ${safeDesc}\n\n`;
     if (g.invite_link) {
-            const shortTitle = g.title.length > 14 ? g.title.slice(0, 12) + '…' : g.title;
+      const rawTitle = g.title || 'گروه';
+      const shortTitle = rawTitle.length > 14 ? rawTitle.slice(0, 12) + '…' : rawTitle;
       buttons.push([{ text: `ورود به ${shortTitle} 🚀`, url: g.invite_link }]);
     }
   });
@@ -2930,7 +3384,7 @@ async function showUserStatus(chatId, userId, token, db) {
     SELECT dc.*, g.title as group_title, g.username as group_username
     FROM daily_couples dc
     JOIN groups g ON dc.chat_id = g.chat_id
-    WHERE (dc.user1_id = ? OR dc.user2_id = ? OR dc.user3_id = ?) AND dc.ship_date = ?
+    WHERE (dc.user1_id = ? OR dc.user2_id = ? OR dc.user3_id = ?) AND dc.ship_date = ? AND dc.reroll_count = 0
   `).bind(userId, userId, userId, tehran.dateStr).all();
 
   const ships = list.results || [];
@@ -2956,9 +3410,12 @@ async function showUserStatus(chatId, userId, token, db) {
     }
 
     const scorePart = (s.compatibility_score !== null && s.compatibility_score !== undefined && s.compatibility_score > 0) ? `\n   📊 درصد تفاهم: ${s.compatibility_score}٪` : '';
-    text += `${idx + 1}. 👥 <b>${s.group_title}</b>${scorePart}\n   ✨ وجه اشتراک: ${s.reason}\n\n`;
+    const safeTitle = escapeHtml(s.group_title || 'گروه');
+    const safeReason = escapeHtml(s.reason || 'شانس تصادفی کیوپید');
+    text += `${idx + 1}. 👥 <b>${safeTitle}</b>${scorePart}\n   ✨ وجه اشتراک: ${safeReason}\n\n`;
     if (link) {
-            const shortTitle = s.group_title.length > 14 ? s.group_title.slice(0, 12) + '…' : s.group_title;
+      const rawTitle = s.group_title || 'گروه';
+      const shortTitle = rawTitle.length > 14 ? rawTitle.slice(0, 12) + '…' : rawTitle;
       buttons.push([{ text: `مشاهده در ${shortTitle} 🔗`, url: link }]);
     }
   });
@@ -2983,8 +3440,10 @@ async function handleAdminPanel(chatId, userId, text, token, db) {
   const modeSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'mode'`).first();
   const currentMode = modeSetting?.value || 'public';
 
-  const parts = text.split(' ');
+  const parts = text.trim().split(/\s+/);
   const subCmd = parts[1]?.toLowerCase();
+  const rawArg = parts[2] || '';
+  const isValidIntArg = /^-?\d{1,16}$/.test(rawArg) && Number.isSafeInteger(Number(rawArg));
 
   if (subCmd === 'public' || subCmd === 'private') {
     await db.prepare(`UPDATE bot_settings SET value = ? WHERE key = 'mode'`).bind(subCmd).run();
@@ -2992,45 +3451,62 @@ async function handleAdminPanel(chatId, userId, text, token, db) {
     return;
   }
 
-  if (subCmd === 'whitelist' && parts[2]) {
-    const targetChat = parseInt(parts[2], 10);
+  if (subCmd === 'whitelist') {
+    if (!isValidIntArg) {
+      await sendMessage(token, chatId, `⚠️ لطفاً شناسه عددی معتبر گروه را وارد کنید (مثلاً: <code>/admin whitelist -100123456</code>).`);
+      return;
+    }
+    const targetChat = Number(rawArg);
     await db.prepare(`INSERT INTO groups (chat_id, mode_override) VALUES (?, 'allowed') ON CONFLICT(chat_id) DO UPDATE SET mode_override = 'allowed'`).bind(targetChat).run();
     await sendMessage(token, chatId, `✅ گروه <code>${targetChat}</code> با موفقیت وایت‌لیست شد (همیشه فعال).`);
     return;
   }
 
-  if (subCmd === 'blacklist' && parts[2]) {
-    const targetChat = parseInt(parts[2], 10);
+  if (subCmd === 'blacklist') {
+    if (!isValidIntArg) {
+      await sendMessage(token, chatId, `⚠️ لطفاً شناسه عددی معتبر گروه را وارد کنید (مثلاً: <code>/admin blacklist -100123456</code>).`);
+      return;
+    }
+    const targetChat = Number(rawArg);
     await db.prepare(`INSERT INTO groups (chat_id, mode_override) VALUES (?, 'blocked') ON CONFLICT(chat_id) DO UPDATE SET mode_override = 'blocked'`).bind(targetChat).run();
     await sendMessage(token, chatId, `🚫 گروه <code>${targetChat}</code> بلک‌لیست شد (همیشه غیرفعال).`);
     return;
   }
 
-  if (subCmd === 'banuser' && parts[2]) {
-    const targetUserId = parseInt(parts[2], 10);
+  if (subCmd === 'banuser') {
+    if (!isValidIntArg) {
+      await sendMessage(token, chatId, `⚠️ لطفاً آیدی عددی معتبر کاربر را وارد کنید (مثلاً: <code>/admin banuser 123456789</code>).`);
+      return;
+    }
+    const targetUserId = Number(rawArg);
     const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-    const bannedList = safeJsonArray(banSetting?.value);
+    const bannedList = safeJsonArray(banSetting?.value).filter(id => Number.isSafeInteger(id));
     if (!bannedList.includes(targetUserId)) {
       bannedList.push(targetUserId);
       await db.prepare(`INSERT INTO bot_settings (key, value) VALUES ('banned_users', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(bannedList)).run();
+      invalidateBannedUsersCache();
     }
     await sendMessage(token, chatId, `🚫 کاربر <code>${targetUserId}</code> با موفقیت در لیست سیاه کل ربات قرار گرفت.`);
     return;
   }
 
-  if (subCmd === 'unbanuser' && parts[2]) {
-    const targetUserId = parseInt(parts[2], 10);
+  if (subCmd === 'unbanuser') {
+    if (!isValidIntArg) {
+      await sendMessage(token, chatId, `⚠️ لطفاً آیدی عددی معتبر کاربر را وارد کنید (مثلاً: <code>/admin unbanuser 123456789</code>).`);
+      return;
+    }
+    const targetUserId = Number(rawArg);
     const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-    let bannedList = safeJsonArray(banSetting?.value);
-    bannedList = bannedList.filter(id => id !== targetUserId);
+    let bannedList = safeJsonArray(banSetting?.value).filter(id => Number.isSafeInteger(id) && id !== targetUserId);
     await db.prepare(`INSERT INTO bot_settings (key, value) VALUES ('banned_users', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).bind(JSON.stringify(bannedList)).run();
+    invalidateBannedUsersCache();
     await sendMessage(token, chatId, `✅ کاربر <code>${targetUserId}</code> از لیست سیاه خارج شد.`);
     return;
   }
 
   if (subCmd === 'banlist') {
     const banSetting = await db.prepare(`SELECT value FROM bot_settings WHERE key = 'banned_users'`).first();
-    const bannedList = safeJsonArray(banSetting?.value);
+    const bannedList = safeJsonArray(banSetting?.value).filter(id => Number.isSafeInteger(id));
     if (bannedList.length === 0) {
       await sendMessage(token, chatId, `📋 لیست سیاه کاربران خالی است.`);
     } else {
@@ -3041,4 +3517,200 @@ async function handleAdminPanel(chatId, userId, text, token, db) {
 
   const adminMsg = `👑 <b>پنل مدیریت ادمین کل ربات جُفت‌چین</b>\n\n⚙️ <b>حالت فعلی:</b> ${currentMode === 'public' ? 'عمومی (کارکرد در همه گروه‌ها)' : 'خصوصی (فقط گروه‌هایی که سازنده حضور دارد)'}\n\n<b>دستورات مدیریتی:</b>\n• <code>/admin public</code> : تغییر به حالت عمومی\n• <code>/admin private</code> : تغییر به حالت خصوصی\n• <code>/admin whitelist &lt;chat_id&gt;</code> : وایت‌لیست کردن یک گروه خاص\n• <code>/admin blacklist &lt;chat_id&gt;</code> : بلک‌لیست کردن یک گروه خاص\n• <code>/admin banuser &lt;user_id&gt;</code> : مسدودسازی کامل یک کاربر\n• <code>/admin unbanuser &lt;user_id&gt;</code> : رفع مسدودیت کاربر\n• <code>/admin banlist</code> : مشاهده لیست سیاه کاربران`;
   await sendMessage(token, chatId, adminMsg);
+}
+
+// پردازش انتخاب بومی کاربر در پیوی (KeyboardButtonRequestUsers -> users_shared)
+async function handleSharedUserSelection(chatId, fromUser, usersShared, token, db) {
+  const picked = usersShared?.users?.[0];
+  if (!picked || !picked.user_id) return;
+
+  const targetId = picked.user_id;
+  if (targetId === fromUser.id) {
+    await sendMessage(token, chatId, `❌ شما نمی‌توانید خودتان را انتخاب کنید!`, { reply_markup: { remove_keyboard: true } });
+    return;
+  }
+
+  const pickedName = [picked.first_name, picked.last_name].filter(Boolean).join(' ').trim() || (picked.username ? `@${picked.username}` : `کاربر ${targetId}`);
+  const profile = await db.prepare(`SELECT onboarding_step FROM user_profiles WHERE user_id = ?`).bind(fromUser.id).first();
+  const isBlockMode = usersShared.request_id === 1 || profile?.onboarding_step === 'waiting_block_target';
+
+  await db.prepare(`UPDATE user_profiles SET onboarding_step = 'done' WHERE user_id = ?`).bind(fromUser.id).run();
+  await sendMessage(token, chatId, `✅ فرد انتخاب‌شده: <b>${escapeHtml(pickedName)}</b>`, { reply_markup: { remove_keyboard: true } });
+
+  if (isBlockMode) {
+    const alreadyBlocked = await db.prepare(`SELECT 1 as ok FROM user_ship_blocks WHERE user_id = ? AND blocked_user_id = ? LIMIT 1`).bind(fromUser.id, targetId).first();
+    if (!alreadyBlocked) {
+      await db.prepare(`INSERT OR IGNORE INTO user_ship_blocks (user_id, blocked_user_id) VALUES (?, ?)`).bind(fromUser.id, targetId).run();
+      const quickCard = {
+        inline_keyboard: [
+          [{ text: '🔓 پشیمان شدم / اجازه شیپ دوباره', callback_data: `pair_unblock_${targetId}`, style: 'success' }],
+          [{ text: '📋 مشاهده لیست سیاه', callback_data: 'block_ship_menu' }]
+        ]
+      };
+      await sendMessage(token, chatId, `🚫 <b>${escapeHtml(pickedName)}</b> در لیست سیاه شیپینگ شما قرار گرفت!\nاز این پس در هیچ گروهی با هم شیپ نخواهید شد.`, { reply_markup: quickCard });
+      return;
+    }
+  }
+
+  await renderPairStatusCard(chatId, fromUser, targetId, pickedName, token, db);
+}
+
+// حالت اینلاین (@JoftChinBot در هر چتی بدون افشای اطلاعات خصوصی پروفایل)
+async function handleInlineQuery(iq, token, db) {
+  const fromUser = iq.from;
+  if (!fromUser) return;
+
+  const bannedSet = await getBannedUsersSet(db);
+  if (bannedSet.has(fromUser.id)) {
+    await tgCall(token, 'answerInlineQuery', { inline_query_id: iq.id, results: [], cache_time: 10, is_personal: true });
+    return;
+  }
+
+  const queryText = escapeHtml((iq.query || '').trim().slice(0, 40));
+  const tehran = getTehranDate();
+  const results = [];
+
+  if (queryText) {
+    // درصد شانسی تفریحی و قطعی در همان روز برای سرگرمی بدون افشای اطلاعات دیتابیس
+    const seedStr = `${tehran.dateStr}_${fromUser.id}_${queryText}`;
+    let hash = 0;
+    for (let i = 0; i < seedStr.length; i++) {
+      hash = ((hash << 5) - hash + seedStr.charCodeAt(i)) | 0;
+    }
+    const funPercent = 35 + (Math.abs(hash) % 65);
+    results.push({
+      type: 'article',
+      id: `luck_${Math.abs(hash)}`,
+      title: `💘 تست شانس کیوپیدی با «${queryText}»`,
+      description: `ارسال کارت سرگرمی درصد تفاهم امروز (${funPercent}٪)`,
+      input_message_content: {
+        message_text: `💘 <b>تست شانس کیوپیدی امروز:</b>\n\n👤 <b>${escapeHtml(fromUser.first_name || 'من')}</b> + <b>${queryText}</b> = <b>${funPercent}٪</b> ✨\n\n<i>پیش‌بینی تفریحی جُفت‌چین برای امروز!</i>`,
+        parse_mode: 'HTML'
+      }
+    });
+  }
+
+  const myShip = await db.prepare(`
+    SELECT dc.compatibility_score, dc.reason, g.title as group_title,
+      (SELECT first_name FROM group_members WHERE user_id = dc.user1_id LIMIT 1) as u1_name,
+      (SELECT first_name FROM group_members WHERE user_id = dc.user2_id LIMIT 1) as u2_name
+    FROM daily_couples dc
+    JOIN groups g ON dc.chat_id = g.chat_id
+    WHERE (dc.user1_id = ? OR dc.user2_id = ?) AND dc.ship_date = ? AND dc.reroll_count = 0
+    ORDER BY dc.id DESC LIMIT 1
+  `).bind(fromUser.id, fromUser.id, tehran.dateStr).first();
+
+  if (myShip) {
+    const scoreTxt = myShip.compatibility_score > 0 ? `\n📊 درصد تفاهم: ${myShip.compatibility_score}٪` : '';
+    results.push({
+      type: 'article',
+      id: `myship_${tehran.dateStr}`,
+      title: `💘 اشتراک‌گذاری زوج امروز من در گروه`,
+      description: `${myShip.u1_name || 'یار اول'} + ${myShip.u2_name || 'یار دوم'}`,
+      input_message_content: {
+        message_text: `💘 <b>زوج امروز من در گروه ${escapeHtml(myShip.group_title || '')}:</b>\n<b>${escapeHtml(myShip.u1_name || 'یار اول')}</b> + <b>${escapeHtml(myShip.u2_name || 'یار دوم')}</b> = ❤️${scoreTxt}`,
+        parse_mode: 'HTML'
+      }
+    });
+  }
+
+  results.push({
+    type: 'article',
+    id: 'cupid_card_invite',
+    title: '🏹 معرفی ربات جُفت‌چین (Cupid)',
+    description: 'ارسال معرفی کوتاه ربات شیپینگ هوشمند',
+    input_message_content: {
+      message_text: `🏹 <b>ربات جُفت‌چین (JoftChin)</b>\nانتخاب هوشمند زوج روز در گروه‌ها بر اساس سن، شهر، اهداف رابطه و واکنش‌های گروهی! 💘\n\n👉 @JoftChinBot`,
+      parse_mode: 'HTML'
+    }
+  });
+
+  await tgCall(token, 'answerInlineQuery', {
+    inline_query_id: iq.id,
+    results: results.slice(0, 5),
+    cache_time: 10,
+    is_personal: true
+  });
+}
+
+// کارت گرافیکی شناسنامه عشقی با ویجت تعاملی HTML تلگرام (Bot API 10.4 sendWidget)
+const PROFILE_WIDGET_HTML = `<!DOCTYPE html><html dir="rtl"><head><meta charset="utf-8"><style>
+body{margin:0;padding:12px 12px max(12px,env(safe-area-inset-bottom));font-family:system-ui,sans-serif;color:var(--tg-theme-text-color);background:transparent}
+.c{border-radius:14px;padding:12px;background:var(--tg-theme-secondary-bg-color)}
+.h{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-weight:700;font-size:15px}
+.b{font-size:12px;padding:3px 8px;border-radius:99px;font-weight:600}
+.on{background:rgba(46,204,113,.18);color:#27ae60}.off{background:rgba(231,76,60,.18);color:#e74c3c}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:12px;margin:8px 0}
+.k{color:var(--tg-theme-hint-color);font-size:11px}.v{font-weight:600}
+button{width:100%;margin-top:8px;padding:9px;border:0;border-radius:10px;background:var(--tg-theme-button-color);color:var(--tg-theme-button-text-color);font-weight:600;cursor:pointer}
+</style></head><body><div class="c"><div class="h"><span id="n">شناسنامه عشقی</span><span id="s" class="b"></span></div>
+<div class="g"><div><div class="k">🎂 سن</div><div id="a" class="v">-</div></div><div><div class="k">📍 شهر</div><div id="l" class="v">-</div></div>
+<div><div class="k">⚧ هویت</div><div id="gn" class="v">-</div></div><div><div class="k">💍 وضعیت</div><div id="st" class="v">-</div></div></div>
+<button id="bt" onclick="t()">تغییر وضعیت شیپ</button></div><script>
+const W=window.TelegramWidget;function r(){let d={};try{d=JSON.parse(W.chatData||'{}')}catch{}
+document.getElementById('n').textContent=d.n||'شناسنامه عشقی';
+document.getElementById('a').textContent=d.a||'تنظیم‌نشده';
+document.getElementById('l').textContent=d.l||'تنظیم‌نشده';
+document.getElementById('gn').textContent=d.gn||'تنظیم‌نشده';
+document.getElementById('st').textContent=d.st||'تنظیم‌نشده';
+const sb=document.getElementById('s'),bt=document.getElementById('bt');
+if(d.off){sb.textContent='خاموش ⛔';sb.className='b off';bt.textContent='✅ فعال‌سازی دوباره شیپ'}
+else{sb.textContent='فعال ✅';sb.className='b on';bt.textContent='⛔ خاموش‌کردن شیپ در همه گروه‌ها'}}
+async function t(){const bt=document.getElementById('bt');bt.disabled=true;try{await W.request('toggle_opt')}catch{}bt.disabled=false}
+W.onEvent('chatDataChanged',r);r();W.ready();
+</script></body></html>`;
+
+async function buildProfileWidgetState(user, db) {
+  const p = await db.prepare(`SELECT * FROM user_profiles WHERE user_id = ?`).bind(user.id).first();
+  const age = p?.birth_year ? `${calculateExactAge(p.birth_year, p.birth_month, p.birth_day)} ساله` : 'تنظیم‌نشده';
+  const state = {
+    n: (user.first_name || p?.first_name || 'کاربر').slice(0, 32),
+    a: age,
+    l: p?.city ? `${p.city}`.slice(0, 28) : 'تنظیم‌نشده',
+    gn: (p?.gender_identity || 'تنظیم‌نشده').split('|')[0].trim().slice(0, 24),
+    st: (p?.relationship_status || 'تنظیم‌نشده').slice(0, 24),
+    off: Boolean(p?.is_global_opted_out)
+  };
+  return JSON.stringify(state);
+}
+
+async function sendProfileWidgetCard(chatId, user, token, db) {
+  const chatData = await buildProfileWidgetState(user, db);
+  const parsed = JSON.parse(chatData);
+  const caption = `🪪 <b>کارت شناسنامه عشقی ${escapeHtml(parsed.n)}</b>\n📍 ${escapeHtml(parsed.l)} | 🎂 ${escapeHtml(parsed.a)}\n📌 وضعیت شیپ: ${parsed.off ? 'خاموش ⛔' : 'فعال ✅'}`;
+  const res = await tgCall(token, 'sendWidget', {
+    chat_id: chatId,
+    html: PROFILE_WIDGET_HTML,
+    chat_data: chatData,
+    caption,
+    parse_mode: 'HTML',
+    allow_queries: true
+  });
+  if (!res?.ok) {
+    await sendMessage(token, chatId, caption);
+  }
+}
+
+async function handleWidgetQuery(wq, token, db) {
+  const user = wq.from;
+  if (!user) return;
+  if (wq.data === 'toggle_opt') {
+    const cur = await db.prepare(`SELECT is_global_opted_out FROM user_profiles WHERE user_id = ?`).bind(user.id).first();
+    const nextOff = !cur?.is_global_opted_out;
+    await setGlobalOptOutStatus(db, user, nextOff);
+    await tgCall(token, 'answerWidgetQuery', {
+      widget_query_id: wq.id,
+      data: nextOff ? 'off' : 'on'
+    });
+    if (wq.chat?.id && wq.message_id) {
+      const nextData = await buildProfileWidgetState(user, db);
+      await tgCall(token, 'editMessageWidgetData', {
+        chat_id: wq.chat.id,
+        message_id: wq.message_id,
+        chat_data: nextData
+      });
+    }
+  } else {
+    await tgCall(token, 'answerWidgetQuery', { widget_query_id: wq.id, data: 'ok' });
+  }
 }

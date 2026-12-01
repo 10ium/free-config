@@ -482,35 +482,35 @@ const RELATIONSHIP_STATUSES = [
 ];
 
 const AGE_MIN_DIFF_OPTIONS = [
-  { text: 'حداقل ۱۵ سال از من کوچک‌تر', diff: -15 },
-  { text: 'حداقل ۱۰ سال از من کوچک‌تر', diff: -10 },
-  { text: 'حداقل ۷ سال از من کوچک‌تر', diff: -7 },
-  { text: 'حداقل ۵ سال از من کوچک‌تر', diff: -5 },
-  { text: 'حداقل ۳ سال از من کوچک‌تر', diff: -3 },
-  { text: 'حداقل هم‌سن با من (۰ سال)', diff: 0 },
-  { text: 'حداقل ۳ سال از من بزرگ‌تر', diff: 3 },
-  { text: 'حداقل ۵ سال از من بزرگ‌تر', diff: 5 },
-  { text: 'بدون حداقل (مهم نیست)', diff: -50 }
+  { text: '۱۵ سال کوچک‌تر', diff: -15 },
+  { text: '۱۰ سال کوچک‌تر', diff: -10 },
+  { text: '۷ سال کوچک‌تر', diff: -7 },
+  { text: '۵ سال کوچک‌تر', diff: -5 },
+  { text: '۳ سال کوچک‌تر', diff: -3 },
+  { text: 'هم‌سن (۰ سال)', diff: 0 },
+  { text: '۳ سال بزرگ‌تر', diff: 3 },
+  { text: '۵ سال بزرگ‌تر', diff: 5 },
+  { text: 'بدون حداقل', diff: -50 }
 ];
 
 const AGE_MAX_DIFF_OPTIONS = [
-  { text: 'حداکثر ۵ سال از من کوچک‌تر', diff: -5 },
-  { text: 'حداکثر ۳ سال از من کوچک‌تر', diff: -3 },
-  { text: 'حداکثر هم‌سن با من (۰ سال)', diff: 0 },
-  { text: 'حداکثر ۳ سال از من بزرگ‌تر', diff: 3 },
-  { text: 'حداکثر ۵ سال از من بزرگ‌تر', diff: 5 },
-  { text: 'حداکثر ۷ سال از من بزرگ‌تر', diff: 7 },
-  { text: 'حداکثر ۱۰ سال از من بزرگ‌تر', diff: 10 },
-  { text: 'حداکثر ۱۵ سال از من بزرگ‌تر', diff: 15 },
-  { text: 'بدون حداکثر (مهم نیست)', diff: 50 }
+  { text: '۵ سال کوچک‌تر', diff: -5 },
+  { text: '۳ سال کوچک‌تر', diff: -3 },
+  { text: 'هم‌سن (۰ سال)', diff: 0 },
+  { text: '۳ سال بزرگ‌تر', diff: 3 },
+  { text: '۵ سال بزرگ‌تر', diff: 5 },
+  { text: '۷ سال بزرگ‌تر', diff: 7 },
+  { text: '۱۰ سال بزرگ‌تر', diff: 10 },
+  { text: '۱۵ سال بزرگ‌تر', diff: 15 },
+  { text: 'بدون حداکثر', diff: 50 }
 ];
 
 const DISTANCE_OPTIONS = [
-  { text: 'فقط افراد شهر خودم', km: 25 },
-  { text: 'تا ۱۰۰ کیلومتر (شهرهای نزدیک)', km: 100 },
-  { text: 'تا ۲۵۰ کیلومتر (شهرهای هم‌استانی)', km: 250 },
+  { text: 'فقط شهر خودم', km: 25 },
+  { text: 'تا ۱۰۰ کیلومتر', km: 100 },
+  { text: 'تا ۲۵۰ کیلومتر', km: 250 },
   { text: 'تا ۵۰۰ کیلومتر', km: 500 },
-  { text: 'سراسر ایران (رابطه از راه دور)', km: 3000 }
+  { text: 'سراسر ایران', km: 3000 }
 ];
 
 const RELIGIONS = [
@@ -2138,8 +2138,8 @@ async function showShipHistoryMenu(chatId, threadId, token) {
   const text = `📜 <b>تاریخچه زوج‌های گروه جُفت‌چین</b>\nبازه زمانی مورد نظر را انتخاب کنید:`;
   const keyboard = {
     inline_keyboard: [
-      [{ text: '📅 ۷ روز اخیر (هفتگی)', callback_data: `his_${chatId}_7_0` }, { text: '🗓 ۳۰ روز اخیر (ماهانه)', callback_data: `his_${chatId}_30_0` }],
-      [{ text: '📆 سال جاری', callback_data: `his_${chatId}_365_0` }, { text: '🏆 از ابتدا تاکنون (تاریخچه کامل)', callback_data: `his_${chatId}_all_0` }]
+      [{ text: '📅 ۷ روز اخیر', callback_data: `his_${chatId}_7_0` }, { text: '🗓 ۳۰ روز اخیر', callback_data: `his_${chatId}_30_0` }],
+      [{ text: '📆 سال جاری', callback_data: `his_${chatId}_365_0` }, { text: '🏆 تاریخچه کامل', callback_data: `his_${chatId}_all_0` }]
     ]
   };
   await sendMessage(token, chatId, text, { message_thread_id: threadId, reply_markup: keyboard });
@@ -2331,14 +2331,14 @@ async function renderPairStatusCard(chatId, user, targetId, targetNameHint, toke
     `👇 <i>با دکمه‌های زیر می‌توانید همان لحظه امکان شیپ شدن یا نشدن با این فرد را تایید یا تغییر دهید:</i>`;
 
   const actionBtn = isBlockedByMe
-    ? { text: '✅ تایید اجازه شیپ دوباره (حذف از لیست سیاه)', callback_data: `pair_unblock_${targetId}`, style: 'success' }
-    : { text: '🚫 مسدود کردن (با این فرد شیپ نشوم)', callback_data: `pair_block_${targetId}`, style: 'danger' };
+    ? { text: '✅ اجازه شیپ دوباره', callback_data: `pair_unblock_${targetId}`, style: 'success' }
+    : { text: '🚫 مسدود کردن', callback_data: `pair_block_${targetId}`, style: 'danger' };
 
   const keyboard = {
     inline_keyboard: [
       [actionBtn],
-      [{ text: '🔍 بررسی فرد دیگر', callback_data: 'manage_ship_target' }, { text: '🚫 لیست سیاه من', callback_data: 'block_ship_menu' }],
-      [{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'main_menu' }]
+      [{ text: '🔍 بررسی فرد دیگر', callback_data: 'manage_ship_target' }, { text: '🚫 لیست سیاه', callback_data: 'block_ship_menu' }],
+      [{ text: '🔙 بازگشت', callback_data: 'main_menu' }]
     ]
   };
 
@@ -2383,26 +2383,26 @@ async function showBlockShipMenu(chatId, user, token, db, editMessageId = null) 
       const rawName = row.first_name || (row.username ? `@${row.username}` : `کاربر ${bId}`);
       const shortName = rawName.length > 14 ? rawName.slice(0, 12) + '…' : rawName;
       inlineKeyboard.push([
-        { text: `❌ حذف ${shortName} (شیپ دوباره)`, callback_data: `unblock_ship_${bId}` }
+        { text: `🔓 آزادسازی ${shortName}`, callback_data: `unblock_ship_${bId}` }
       ]);
     }
     if (list.length > maxShow) {
-      text += `<i>(برای مشاهده یا آزادسازی نفرات بیشتر، از «🔍 بررسی و تایید وضعیت یک فرد» استفاده کنید.)</i>\n\n`;
+      text += `<i>(برای مشاهده یا آزادسازی نفرات بیشتر، از «🔍 بررسی وضعیت یک نفر» استفاده کنید.)</i>\n\n`;
     }
 
     inlineKeyboard.push([
-      { text: '🗑️ پاک‌سازی کامل لیست', callback_data: 'clear_all_blocks', style: 'danger' }
+      { text: '🗑️ پاک کردن همه', callback_data: 'clear_all_blocks', style: 'danger' }
     ]);
   }
 
   inlineKeyboard.push([
-    { text: '🔍 بررسی و تایید وضعیت یک فرد', callback_data: 'manage_ship_target' }
+    { text: '🔍 بررسی وضعیت یک نفر', callback_data: 'manage_ship_target' }
   ]);
   inlineKeyboard.push([
-    { text: '➕ افزودن مسدودی جدید', callback_data: 'add_block_ship' }
+    { text: '➕ مسدود کردن نفر جدید', callback_data: 'add_block_ship' }
   ]);
   inlineKeyboard.push([
-    { text: '🔙 بازگشت به منو', callback_data: 'main_menu' }
+    { text: '🔙 بازگشت', callback_data: 'main_menu' }
   ]);
 
   if (editMessageId) {
@@ -2464,22 +2464,22 @@ async function showUserProfileMenu(chatId, user, token, db) {
 
   const keyboard = {
     inline_keyboard: [
-      [{ text: '🎂 تاریخ تولد شمسی (با روز/ماه)', callback_data: 'step_birth' }],
-      [{ text: '📍 انتخاب استان و شهر', callback_data: 'step_province' }],
-      [{ text: '⚧ هویت جنسیتی من', callback_data: 'step_gender' }],
-      [{ text: '🎯 با چه جنسیت‌هایی شیپ شوم؟', callback_data: 'step_target_gender' }],
-      [{ text: '💖 هدف از رابطه', callback_data: 'step_goals' }],
-      [{ text: '💍 وضعیت رابطه و تأهل فعلی', callback_data: 'step_status' }],
-      [{ text: '🔗 ساختار رابطه (تک‌همسری/چندعشقی)', callback_data: 'step_structure' }],
-      [{ text: '📐 ترجیح اختلاف سنی', callback_data: 'step_age_diff' }],
-      [{ text: '🗺 محدوده فاصله مکانی مجاز', callback_data: 'step_distance' }],
+      [{ text: '🎂 تاریخ تولد', callback_data: 'step_birth' }],
+      [{ text: '📍 شهر و استان', callback_data: 'step_province' }],
+      [{ text: '⚧ جنسیت', callback_data: 'step_gender' }],
+      [{ text: '🎯 گرایش / جنسیت هدف', callback_data: 'step_target_gender' }],
+      [{ text: '💖 هدف رابطه', callback_data: 'step_goals' }],
+      [{ text: '💍 وضعیت تأهل', callback_data: 'step_status' }],
+      [{ text: '🔗 ساختار رابطه', callback_data: 'step_structure' }],
+      [{ text: '📐 بازه سنی', callback_data: 'step_age_diff' }],
+      [{ text: '🗺 محدوده فاصله', callback_data: 'step_distance' }],
       [{ text: '🕊 مذهب', callback_data: 'step_religion' }],
-      [{ text: '⛓ نقش‌های مکمل (BDSM)', callback_data: 'step_bdsm' }],
-      [{ text: profile.is_global_opted_out ? '🔴 حضور در شیپینگ: غیرفعال (فعال‌سازی)' : '🟢 حضور در شیپینگ: فعال (غیرفعال‌سازی)', callback_data: 'toggle_global_optout', style: profile.is_global_opted_out ? 'success' : 'danger' }],
-      [{ text: '🚫 لیست سیاه شیپ', callback_data: 'block_ship_menu' }],
-      [{ text: '💘 شیپ مستقیم در پیوی (بدون گروه)', callback_data: 'direct_ship_menu' }],
-      [{ text: '🪪 کارت گرافیکی شناسنامه من (ویجت)', callback_data: 'show_profile_widget', style: 'primary' }],
-      [{ text: '🔍 کشف گروه‌های جدید 🎲', callback_data: 'explore_groups' }, { text: '📊 وضعیت امروز من', callback_data: 'my_status' }]
+      [{ text: '⛓ نقش‌های BDSM', callback_data: 'step_bdsm' }],
+      [{ text: profile.is_global_opted_out ? '🔴 وضعیت شیپ: خاموش' : '🟢 وضعیت شیپ: فعال', callback_data: 'toggle_global_optout', style: profile.is_global_opted_out ? 'success' : 'danger' }],
+      [{ text: '🚫 لیست سیاه', callback_data: 'block_ship_menu' }],
+      [{ text: '💘 شیپ مستقیم', callback_data: 'direct_ship_menu' }],
+      [{ text: '🪪 کارت شناسنامه', callback_data: 'show_profile_widget', style: 'primary' }],
+      [{ text: '🔍 کشف گروه‌ها', callback_data: 'explore_groups' }, { text: '📊 وضعیت من', callback_data: 'my_status' }]
     ]
   };
 
@@ -2885,7 +2885,7 @@ async function handleCallbackQuery(cb, token, db) {
       }));
       buttons.push(row);
     }
-    buttons.push([{ text: '⚖️ تنظیم میزان اهمیت مذهب', callback_data: 'step_rel_imp', style: 'primary' }]);
+    buttons.push([{ text: '⚖️ اهمیت مذهب', callback_data: 'step_rel_imp', style: 'primary' }]);
     buttons.push([{ text: '🔙 بازگشت', callback_data: 'main_menu' }]);
     await editMessageText(token, chatId, messageId, `🕊 <b>مذهب یا باور خود را انتخاب کنید:</b>`, { reply_markup: { inline_keyboard: buttons } });
     return;
@@ -3035,7 +3035,7 @@ async function renderTargetGendersMenu(chatId, messageId, userId, token, db) {
     return [{ text: `${checked ? '✅' : '⬜'} ${item}`, callback_data: `t_tg_${idx}` }];
   });
 
-  buttons.push([{ text: '💾 ذخیره و بازگشت به منو', callback_data: 'main_menu' }]);
+  buttons.push([{ text: '💾 ذخیره و بازگشت', callback_data: 'main_menu' }]);
 
   await editMessageText(token, chatId, messageId, `🎯 <b>با چه جنسیت‌هایی مایل به شیپ شدن هستید؟</b>\nروی گزینه‌ها بزنید تا تیک بخورند، سپس دکمه ذخیره را لمس کنید:`, { reply_markup: { inline_keyboard: buttons } });
 }
@@ -3052,9 +3052,9 @@ async function renderAgeDiffMenu(chatId, messageId, userId, token, db) {
 
   const keyboard = {
     inline_keyboard: [
-      [{ text: `🔽 تغییر حداقل سن (${minDiff > 0 ? '+' : ''}${minDiff})`, callback_data: 'menu_age_min' }],
-      [{ text: `🔼 تغییر حداکثر سن (${maxDiff > 0 ? '+' : ''}${maxDiff})`, callback_data: 'menu_age_max' }],
-      [{ text: '🔙 بازگشت به منوی پروفایل', callback_data: 'main_menu' }]
+      [{ text: `🔽 حداقل سن (${minDiff > 0 ? '+' : ''}${minDiff})`, callback_data: 'menu_age_min' }],
+      [{ text: `🔼 حداکثر سن (${maxDiff > 0 ? '+' : ''}${maxDiff})`, callback_data: 'menu_age_max' }],
+      [{ text: '🔙 بازگشت', callback_data: 'main_menu' }]
     ]
   };
 
@@ -3070,7 +3070,7 @@ async function renderGoalsMenu(chatId, messageId, userId, token, db) {
     return [{ text: `${checked ? '✅' : '⬜'} ${goal}`, callback_data: `t_goal_${idx}` }];
   });
 
-  buttons.push([{ text: '💾 ذخیره و بازگشت به منو', callback_data: 'main_menu' }]);
+  buttons.push([{ text: '💾 ذخیره و بازگشت', callback_data: 'main_menu' }]);
 
   await editMessageText(token, chatId, messageId, `💖 <b>هدف از رابطه:</b>\nروی گزینه‌های مورد نظر بزنید تا تیک بخورند، سپس دکمه ذخیره را لمس کنید:`, { reply_markup: { inline_keyboard: buttons } });
 }
@@ -3084,7 +3084,7 @@ async function renderBDSMMenu(chatId, messageId, userId, token, db) {
     return [{ text: `${checked ? '✅' : '⬜'} ${role}`, callback_data: `t_bdsm_${idx}` }];
   });
 
-  buttons.push([{ text: '💾 ذخیره و بازگشت به منو', callback_data: 'main_menu' }]);
+  buttons.push([{ text: '💾 ذخیره و بازگشت', callback_data: 'main_menu' }]);
 
   await editMessageText(token, chatId, messageId, `⛓ <b>نقش‌ها و فانتزی‌های مکمل (BDSM):</b>\nروی گزینه‌ها بزنید تا تیک بخورند، سپس دکمه ذخیره را لمس کنید:`, { reply_markup: { inline_keyboard: buttons } });
 }
@@ -3098,11 +3098,11 @@ async function renderDirectShipMenu(chatId, messageId, user, token, db) {
   const text = `💘 <b>شیپ مستقیم در پیوی (بدون نیاز به گروه)</b>\n\nبا فعال کردن این بخش، کیوپید شما را با سایر کاربران ربات در سراسر ایران که با شما تفاهم دارند مچ می‌کند!\n\n⚙️ <b>وضعیت فعال‌سازی:</b> ${isActive ? 'فعال ✅' : 'غیرفعال ❌'}\n👤 <b>اشتراک آیدی کاربری:</b> ${shareUser ? 'نمایش به پارتنر ✅' : 'مخفی ❌'}\n🔗 <b>لینک گروه مشترک:</b> ${groupLink}\n\n<i>برای حفظ حریم خصوصی، آیدی شما فقط در صورت اجازه خودتان به پارتنر نشان داده می‌شود.</i>`;
 
   const buttons = [
-    [{ text: isActive ? '❌ غیرفعال‌سازی شیپ مستقیم' : '✅ فعال‌سازی شیپ مستقیم', callback_data: 'toggle_direct_active', style: isActive ? 'danger' : 'success' }],
-    [{ text: shareUser ? '👤 مخفی کردن آیدی من' : '👤 اشتراک‌گذاری آیدی من با پارتنر', callback_data: 'toggle_direct_user' }],
-    [{ text: '🔗 ثبت / ویرایش لینک گروه من', callback_data: 'set_direct_group_link' }],
-    [{ text: '🎲 جستجوی پارتنر و شیپ فوری در پیوی', callback_data: 'request_direct_match', style: 'primary' }],
-    [{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'main_menu' }]
+    [{ text: isActive ? '❌ خاموش کردن' : '✅ فعال کردن', callback_data: 'toggle_direct_active', style: isActive ? 'danger' : 'success' }],
+    [{ text: shareUser ? '👤 مخفی کردن آیدی' : '👤 نمایش آیدی من', callback_data: 'toggle_direct_user' }],
+    [{ text: '🔗 لینک گروه من', callback_data: 'set_direct_group_link' }],
+    [{ text: '🎲 پیدا کردن پارتنر', callback_data: 'request_direct_match', style: 'primary' }],
+    [{ text: '🔙 بازگشت', callback_data: 'main_menu' }]
   ];
 
   await editMessageText(token, chatId, messageId, text, { reply_markup: { inline_keyboard: buttons } });

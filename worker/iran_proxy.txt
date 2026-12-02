@@ -52,7 +52,7 @@ function isIpInIranDb(ip) {
   return found >= 0 && v <= irEnds[found];
 }
 
-// لیست کامل و جامع ۲۵ منبع تجمیع پروکسی ایران (شامل منابع پویا حتی در صورت خالی بودن موقت)
+// لیست کامل و جامع ۲۶ منبع تجمیع پروکسی ایران (شامل منابع پویا حتی در صورت خالی بودن موقت)
 const PROXY_SOURCES = [
   // منابع پیش‌فرض اصلی (حفظ شده و دست‌نخورده)
   { url: 'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/IR/data.txt', type: 'text' },
@@ -65,6 +65,7 @@ const PROXY_SOURCES = [
 
   // منابع و وب‌سرویس‌های آنلاین با تفکیک کشوری ایران
   { url: 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=ir&proxy_format=protocolipport&format=text', type: 'text' },
+  { url: 'https://raw.githubusercontent.com/proxyscrape/free-proxy-list/main/proxies/countries/ir/data.txt', type: 'text' },
   { url: 'https://proxylist.geonode.com/api/proxy-list?country=IR&limit=500&page=1&sort_by=lastChecked&sort_type=desc', type: 'json_geonode' },
   { url: 'https://raw.githubusercontent.com/fate0/proxylist/master/proxy.list', type: 'ndjson_fate0' },
   { url: 'https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list.txt', type: 'text_clarketm' },
@@ -1493,7 +1494,7 @@ function render2055Dashboard(report, proxies, sourceCounts, baseUrl, colo, count
     <!-- Sources Telemetry Table -->
     <div class="glass-panel">
       <div class="panel-header">
-        <h2 class="panel-title">📡 وضعیت لحظه‌ای ۲۵ منبع و پایگاه داده</h2>
+        <h2 class="panel-title">📡 وضعیت لحظه‌ای ۲۶ منبع و پایگاه داده</h2>
       </div>
       <div class="table-responsive">
         <table>

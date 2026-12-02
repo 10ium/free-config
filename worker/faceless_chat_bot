@@ -1,3 +1,338 @@
+// src/telegram.ts
+function escapeHtml(str) {
+  if (!str)
+    return "";
+  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+function isUserBlockedBotError(err) {
+  if (!err)
+    return false;
+  const msg = (err?.message || String(err || "")).toLowerCase();
+  return msg.includes("bot was blocked by the user") || msg.includes("user is deactivated") || msg.includes("chat not found") || msg.includes("can't initiate conversation") || msg.includes("kicked from") || msg.includes("chat was deactivated") || msg.includes("have no rights to send a message");
+}
+var TelegramClient = class {
+  constructor(botToken, fetchFn) {
+    this.botToken = botToken;
+    this.fetchFn = fetchFn;
+    this.baseUrl = `https://api.telegram.org/bot${botToken}`;
+  }
+  baseUrl;
+  async call(method, payload, attempt = 0) {
+    const url = `${this.baseUrl}/${method}`;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 15e3) : null;
+    try {
+      const init = {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller?.signal
+      };
+      const response = this.fetchFn ? await this.fetchFn(url, init) : await fetch(url, init);
+      const data = await response.json();
+      if (!data.ok) {
+        const retryAfter = data.parameters?.retry_after;
+        if ((data.error_code === 429 || /Too Many Requests/i.test(data.description || "")) && retryAfter && retryAfter <= 6 && attempt < 2) {
+          console.warn(`Telegram rate limit on [${method}], waiting ${retryAfter}s before auto-retry...`);
+          await new Promise((resolve) => setTimeout(resolve, (retryAfter + 0.5) * 1e3));
+          return await this.call(method, payload, attempt + 1);
+        }
+        console.error(`Telegram API error [${method}]:`, data.description, payload);
+        throw new Error(`Telegram API [${method}] failed: ${data.description}`);
+      }
+      return data.result;
+    } finally {
+      if (timeoutId)
+        clearTimeout(timeoutId);
+    }
+  }
+  /**
+   * دریافت مشخصات ربات (getMe)
+   */
+  async getMe() {
+    return await this.call("getMe", {});
+  }
+  /**
+   * ارسال پیام متنی
+   */
+  async sendMessage(chatId, text, options = {}) {
+    const payload = {
+      chat_id: chatId,
+      text,
+      parse_mode: options.parse_mode || "HTML",
+      reply_markup: options.reply_markup,
+      message_thread_id: options.message_thread_id
+    };
+    if (options.protect_content) {
+      payload.protect_content = true;
+    }
+    const replyMid = options.reply_to_message_id || options.reply_parameters?.message_id;
+    if (replyMid) {
+      payload.reply_to_message_id = replyMid;
+      payload.allow_sending_without_reply = true;
+      payload.reply_parameters = {
+        message_id: replyMid,
+        allow_sending_without_reply: true
+      };
+    }
+    if (options.disable_web_page_preview !== void 0) {
+      payload.disable_web_page_preview = options.disable_web_page_preview;
+      if (options.disable_web_page_preview) {
+        payload.link_preview_options = { is_disabled: true };
+      }
+    }
+    try {
+      return await this.call("sendMessage", payload);
+    } catch (err) {
+      if ((payload.reply_to_message_id || payload.reply_parameters) && err?.message && /message to be replied not found/i.test(err.message)) {
+        delete payload.reply_to_message_id;
+        delete payload.reply_parameters;
+        delete payload.allow_sending_without_reply;
+        return await this.call("sendMessage", payload);
+      }
+      throw err;
+    }
+  }
+  /**
+   * کپی پیام (انتقال انواع مدیا، متن، ویس و... بدون هدر فوروارد)
+   */
+  async copyMessage(chatId, fromChatId, messageId, options = {}) {
+    const payload = {
+      chat_id: chatId,
+      from_chat_id: fromChatId,
+      message_id: messageId,
+      caption: options.caption,
+      parse_mode: options.parse_mode || "HTML",
+      reply_markup: options.reply_markup,
+      message_thread_id: options.message_thread_id
+    };
+    if (options.protect_content) {
+      payload.protect_content = true;
+    }
+    const replyMid = options.reply_to_message_id || options.reply_parameters?.message_id;
+    if (replyMid) {
+      payload.reply_to_message_id = replyMid;
+      payload.allow_sending_without_reply = true;
+      payload.reply_parameters = {
+        message_id: replyMid,
+        allow_sending_without_reply: true
+      };
+    }
+    try {
+      return await this.call("copyMessage", payload);
+    } catch (err) {
+      if ((payload.reply_to_message_id || payload.reply_parameters) && err?.message && /message to be replied not found/i.test(err.message)) {
+        delete payload.reply_to_message_id;
+        delete payload.reply_parameters;
+        delete payload.allow_sending_without_reply;
+        return await this.call("copyMessage", payload);
+      }
+      throw err;
+    }
+  }
+  /**
+   * کپی گروهی پیام‌ها (ارسال آلبوم‌های چندرسانه‌ای اسلایدی - Telegram Bot API 7.0+)
+   */
+  async copyMessages(chatId, fromChatId, messageIds, options = {}) {
+    const payload = {
+      chat_id: chatId,
+      from_chat_id: fromChatId,
+      message_ids: messageIds,
+      message_thread_id: options.message_thread_id
+    };
+    if (options.protect_content) {
+      payload.protect_content = true;
+    }
+    const replyMid = options.reply_to_message_id || options.reply_parameters?.message_id;
+    if (replyMid) {
+      payload.reply_to_message_id = replyMid;
+      payload.allow_sending_without_reply = true;
+      payload.reply_parameters = {
+        message_id: replyMid,
+        allow_sending_without_reply: true
+      };
+    }
+    try {
+      return await this.call("copyMessages", payload);
+    } catch (err) {
+      if ((payload.reply_parameters || payload.reply_to_message_id) && err?.message && /message to be replied not found/i.test(err.message)) {
+        delete payload.reply_parameters;
+        delete payload.reply_to_message_id;
+        delete payload.allow_sending_without_reply;
+        return await this.call("copyMessages", payload);
+      }
+      throw err;
+    }
+  }
+  /**
+   * ویرایش متن پیام قبلی
+   */
+  async editMessageText(chatId, messageId, text, options = {}) {
+    const payload = {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: options.parse_mode || "HTML",
+      reply_markup: options.reply_markup
+    };
+    if (options.disable_web_page_preview !== void 0) {
+      payload.disable_web_page_preview = options.disable_web_page_preview;
+      if (options.disable_web_page_preview) {
+        payload.link_preview_options = { is_disabled: true };
+      }
+    }
+    return await this.call("editMessageText", payload);
+  }
+  /**
+   * ویرایش کپشن رسانه قبلی
+   */
+  async editMessageCaption(chatId, messageId, caption, options = {}) {
+    return await this.call("editMessageCaption", {
+      chat_id: chatId,
+      message_id: messageId,
+      caption,
+      parse_mode: options.parse_mode || "HTML",
+      reply_markup: options.reply_markup
+    });
+  }
+  /**
+   * ویرایش دکمه‌های شیشه‌ای یک پیام
+   */
+  async editMessageReplyMarkup(chatId, messageId, replyMarkup) {
+    return await this.call("editMessageReplyMarkup", {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: replyMarkup
+    });
+  }
+  /**
+   * حذف یک پیام
+   */
+  async deleteMessage(chatId, messageId) {
+    try {
+      return await this.call("deleteMessage", { chat_id: chatId, message_id: messageId });
+    } catch (e) {
+      console.warn("deleteMessage failed or already deleted", e);
+      return false;
+    }
+  }
+  /**
+   * ثبت ری‌اکشن به پیام (Telegram Bot API 7.0+)
+   */
+  async setMessageReaction(chatId, messageId, reactions, isBig = false) {
+    try {
+      return await this.call("setMessageReaction", {
+        chat_id: chatId,
+        message_id: messageId,
+        reaction: reactions,
+        is_big: isBig
+      });
+    } catch (e) {
+      console.warn("setMessageReaction failed:", e);
+      return false;
+    }
+  }
+  /**
+   * پاسخ به دکمه‌های شیشه‌ای اینلاین
+   */
+  async answerCallbackQuery(callbackQueryId, text, showAlert = false) {
+    return await this.call("answerCallbackQuery", {
+      callback_query_id: callbackQueryId,
+      text,
+      show_alert: showAlert
+    });
+  }
+  /**
+   * ساخت تاپیک اختصاصی در سوپرگروه دارای Forum
+   */
+  async createForumTopic(chatId, name) {
+    return await this.call("createForumTopic", {
+      chat_id: chatId,
+      name
+    });
+  }
+  /**
+   * ویرایش نام تاپیک در سوپرگروه دارای Forum
+   */
+  async editForumTopic(chatId, messageThreadId, name) {
+    try {
+      await this.call("editForumTopic", {
+        chat_id: chatId,
+        message_thread_id: messageThreadId,
+        name: name.slice(0, 128)
+      });
+      return true;
+    } catch (e) {
+      console.warn("Failed to edit forum topic:", e);
+      return false;
+    }
+  }
+  /**
+   * دریافت تعداد اعضای گروه (برای بررسی امنیت و تعداد اعضای غریبه)
+   */
+  async getChatMemberCount(chatId) {
+    try {
+      return await this.call("getChatMemberCount", { chat_id: chatId });
+    } catch (e) {
+      console.warn("getChatMemberCount failed:", e);
+      return 2;
+    }
+  }
+  /**
+   * دریافت اطلاعات عضویت کاربر در گروه (جهت تایید ادمین/مالک بودن)
+   */
+  async getChatMember(chatId, userId) {
+    return await this.call("getChatMember", { chat_id: chatId, user_id: userId });
+  }
+  /**
+   * دریافت اطلاعات چت یا سوپرگروه (جهت بررسی وضعیت Forum و تاپیک‌ها)
+   */
+  async getChat(chatId) {
+    return await this.call("getChat", { chat_id: chatId });
+  }
+  /**
+   * تنظیم منوی دستورات رسمی تلگرام (setMyCommands)
+   */
+  async setMyCommands(commands, scope = { type: "default" }) {
+    return await this.call("setMyCommands", {
+      commands,
+      scope
+    });
+  }
+  /**
+   * تنظیمات برنامه‌نویسی ربات (فعال‌سازی تاپیک در پی‌وی و نوار کناری - Bot API 10.5)
+   */
+  async setMySettings(settings) {
+    try {
+      return await this.call("setMySettings", settings);
+    } catch (e) {
+      console.warn("setMySettings failed:", e);
+      return false;
+    }
+  }
+  /**
+   * پاسخ به جستجوی اینلاین (@bot) برای ارسال کارت لینک ناشناس
+   */
+  async answerInlineQuery(inlineQueryId, results, options = {}) {
+    return await this.call("answerInlineQuery", {
+      inline_query_id: inlineQueryId,
+      results,
+      cache_time: options.cache_time ?? 10,
+      is_personal: options.is_personal ?? true
+    });
+  }
+  /**
+   * ثبت وبهوک در سرورهای تلگرام
+   */
+  async setWebhook(url, secretToken) {
+    return await this.call("setWebhook", {
+      url,
+      secret_token: secretToken,
+      allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "inline_query", "my_chat_member"]
+    });
+  }
+};
+
 // src/db.ts
 var ALLOWED_MEDIA_FILTER_FIELDS = /* @__PURE__ */ new Set([
   "allow_photo",
@@ -30,6 +365,9 @@ var Database = class {
         is_vacation INTEGER NOT NULL DEFAULT 0,
         delivery_mode TEXT NOT NULL DEFAULT 'direct',
         is_banned INTEGER NOT NULL DEFAULT 0,
+        is_bot_blocked INTEGER NOT NULL DEFAULT 0,
+        protect_content INTEGER NOT NULL DEFAULT 0,
+        private_topics_enabled INTEGER NOT NULL DEFAULT 0,
         personal_rate_limit INTEGER NOT NULL DEFAULT 0,
         delivery_destination TEXT NOT NULL DEFAULT 'pv',
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -208,6 +546,12 @@ var Database = class {
     try {
       await this.db.prepare("ALTER TABLE users ADD COLUMN delivery_destination TEXT NOT NULL DEFAULT 'pv'").run().catch(() => {
       });
+      await this.db.prepare("ALTER TABLE users ADD COLUMN is_bot_blocked INTEGER NOT NULL DEFAULT 0").run().catch(() => {
+      });
+      await this.db.prepare("ALTER TABLE users ADD COLUMN protect_content INTEGER NOT NULL DEFAULT 0").run().catch(() => {
+      });
+      await this.db.prepare("ALTER TABLE users ADD COLUMN private_topics_enabled INTEGER NOT NULL DEFAULT 0").run().catch(() => {
+      });
       await this.db.prepare("ALTER TABLE users ADD COLUMN topic_title_style TEXT NOT NULL DEFAULT 'default'").run().catch(() => {
       });
       await this.db.prepare("ALTER TABLE users ADD COLUMN custom_topic_template TEXT DEFAULT NULL").run().catch(() => {
@@ -244,6 +588,28 @@ var Database = class {
    */
   async getUserByHash(hash) {
     return await this.db.prepare("SELECT * FROM users WHERE user_id_hash = ?").bind(hash).first();
+  }
+  /**
+   * دریافت اطلاعات کاربر با استفاده از شناسه عددی داخلی (برای دکمه‌های امن بدون افشای link_token)
+   */
+  async getUserById(id) {
+    return await this.db.prepare("SELECT * FROM users WHERE id = ?").bind(id).first();
+  }
+  /**
+   * بازیابی کاربر از مرجع دکمه (پشتیبانی همزمان از شناسه داخلی u<id> و توکن قدیمی)
+   */
+  async resolveTargetUser(ref) {
+    if (!ref)
+      return null;
+    if (/^u\d+$/.test(ref)) {
+      const id = parseInt(ref.slice(1), 10);
+      if (!isNaN(id)) {
+        const byId = await this.getUserById(id);
+        if (byId)
+          return byId;
+      }
+    }
+    return await this.getUserByLinkToken(ref);
   }
   /**
    * دریافت اطلاعات کاربر با استفاده از توکن لینک اختصاصی (پشتیبانی از جستجوی حساس نبودن به حروف بزرگ/کوچک)
@@ -368,6 +734,15 @@ var Database = class {
   }
   async setCustomTopicTemplate(userHash, template) {
     await this.db.prepare("UPDATE users SET custom_topic_template = ? WHERE user_id_hash = ?").bind(template, userHash).run();
+  }
+  async setUserBotBlocked(userHash, blocked) {
+    await this.db.prepare("UPDATE users SET is_bot_blocked = ? WHERE user_id_hash = ?").bind(blocked ? 1 : 0, userHash).run();
+  }
+  async setProtectContent(userHash, enabled) {
+    await this.db.prepare("UPDATE users SET protect_content = ? WHERE user_id_hash = ?").bind(enabled ? 1 : 0, userHash).run();
+  }
+  async setPrivateTopicsEnabled(userHash, enabled) {
+    await this.db.prepare("UPDATE users SET private_topics_enabled = ? WHERE user_id_hash = ?").bind(enabled ? 1 : 0, userHash).run();
   }
   // ----------------- فیلترهای رسانه -----------------
   async getMediaFilters(hash) {
@@ -793,13 +1168,33 @@ var Database = class {
     const res = await this.db.prepare("SELECT COUNT(*) as count FROM users WHERE is_banned = 1").first();
     return res?.count || 0;
   }
-  async getBannedUsers() {
-    const res = await this.db.prepare("SELECT * FROM users WHERE is_banned = 1 LIMIT 20").all();
+  async getBannedUsers(offset = 0, limit = 15) {
+    const res = await this.db.prepare("SELECT * FROM users WHERE is_banned = 1 LIMIT ? OFFSET ?").bind(limit, offset).all();
     return res.results || [];
   }
   async getAllUsersEncryptedIds() {
-    const res = await this.db.prepare("SELECT encrypted_tg_id FROM users WHERE is_banned = 0").all();
+    const res = await this.db.prepare("SELECT encrypted_tg_id FROM users WHERE is_banned = 0 AND (is_bot_blocked IS NULL OR is_bot_blocked = 0)").all();
     return (res.results || []).map((r) => r.encrypted_tg_id);
+  }
+  async getRandomChatStats() {
+    const q = await this.db.prepare("SELECT COUNT(*) as count FROM random_chat_queue").first();
+    const s = await this.db.prepare("SELECT COUNT(*) as count FROM random_chat_sessions WHERE status = 'active'").first();
+    return {
+      queueCount: q?.count || 0,
+      activeSessionsCount: s?.count || 0
+    };
+  }
+  /**
+   * پاکسازی خودکار رکوردهای منقضی‌شده بدون دست زدن به اطلاعات کاربران
+   */
+  async cleanupExpiredRecords() {
+    const minWindowToKeep = Math.floor((Date.now() - 2 * 60 * 60 * 1e3) / 6e4);
+    await this.db.prepare("DELETE FROM processed_updates WHERE processed_at < datetime('now', '-2 days')").run().catch(() => {
+    });
+    await this.db.prepare("DELETE FROM rate_limits WHERE window_minute < ?").bind(minWindowToKeep).run().catch(() => {
+    });
+    await this.db.prepare("DELETE FROM user_locks WHERE locked_until < ?").bind(Date.now() - 6e4).run().catch(() => {
+    });
   }
   // ----------------- تنظیمات سراسری سیستم -----------------
   async getSetting(key, defaultVal = "") {
@@ -892,16 +1287,42 @@ var Database = class {
   }
   // ----------------- تنظیمات قالب پیام‌های دریافتی -----------------
   async getMessageHeaderSettings(userHash) {
-    const showAlias = await this.getSetting(`hdr_alias:${userHash}`, "true") === "true";
-    const showNick = await this.getSetting(`hdr_nick:${userHash}`, "true") === "true";
-    const showNote = await this.getSetting(`hdr_note:${userHash}`, "true") === "true";
-    const showDate = await this.getSetting(`hdr_date:${userHash}`, "false") === "true";
+    const keys = [
+      `hdr_alias:${userHash}`,
+      `hdr_nick:${userHash}`,
+      `hdr_date:${userHash}`
+    ];
+    const rows = await this.db.prepare("SELECT key, value FROM system_settings WHERE key IN (?, ?, ?)").bind(keys[0], keys[1], keys[2]).all();
+    const map = /* @__PURE__ */ new Map();
+    for (const r of rows.results || []) {
+      map.set(r.key, r.value);
+    }
     return {
-      show_alias: showAlias,
-      show_nickname: showNick,
-      show_note: showNote,
-      show_date: showDate
+      show_alias: (map.get(keys[0]) ?? "true") === "true",
+      show_nickname: (map.get(keys[1]) ?? "true") === "true",
+      show_note: true,
+      show_date: (map.get(keys[2]) ?? "false") === "true"
     };
+  }
+  /**
+   * دریافت لیست مخاطبین همراه با نام انتخابی به صورت یکجا (جلوگیری از کوئری‌های تکراری)
+   */
+  async getContactsWithNotes(userHash, limit = 20) {
+    const contactHashes = (await this.getContactsForUser(userHash)).slice(0, limit);
+    if (contactHashes.length === 0)
+      return [];
+    const [users, notes] = await Promise.all([
+      Promise.all(contactHashes.map((h) => this.getUserByHash(h))),
+      Promise.all(contactHashes.map((h) => this.getNote(userHash, h)))
+    ]);
+    const out = [];
+    for (let i = 0; i < contactHashes.length; i++) {
+      const u = users[i];
+      if (!u)
+        continue;
+      out.push({ user: u, alias: notes[i]?.admin_alias || null });
+    }
+    return out;
   }
   async setMessageHeaderSetting(userHash, key, value) {
     await this.setSetting(`hdr_${key}:${userHash}`, value ? "true" : "false");
@@ -1065,14 +1486,26 @@ var Database = class {
     await this.setSetting(`active_random_partner:${userHash}`, "");
     if (partnerHash) {
       await this.setSetting(`active_random_partner:${partnerHash}`, "");
-      const pState = await this.getSetting(`state:${partnerHash}`);
+      const [pState, pLast] = await Promise.all([
+        this.getSetting(`state:${partnerHash}`),
+        this.getSetting(`last_target:${partnerHash}`)
+      ]);
       if (pState === `target:${userHash}`) {
         await this.setSetting(`state:${partnerHash}`, "");
       }
+      if (pLast === userHash) {
+        await this.setSetting(`last_target:${partnerHash}`, "");
+      }
     }
-    const myState = await this.getSetting(`state:${userHash}`);
+    const [myState, myLast] = await Promise.all([
+      this.getSetting(`state:${userHash}`),
+      this.getSetting(`last_target:${userHash}`)
+    ]);
     if (partnerHash && myState === `target:${partnerHash}`) {
       await this.setSetting(`state:${userHash}`, "");
+    }
+    if (partnerHash && myLast === partnerHash) {
+      await this.setSetting(`last_target:${userHash}`, "");
     }
     return { partnerHash };
   }
@@ -1108,8 +1541,8 @@ function formatPersianDateTime(date = /* @__PURE__ */ new Date()) {
 }
 function buildMessageHeader(senderNick, alias, settings, date = /* @__PURE__ */ new Date()) {
   const parts = [];
-  const cleanAlias = (alias || "").trim();
-  const cleanNick = (senderNick || "\u06A9\u0627\u0631\u0628\u0631").trim();
+  const cleanAlias = escapeHtml((alias || "").trim());
+  const cleanNick = escapeHtml((senderNick || "\u06A9\u0627\u0631\u0628\u0631").trim());
   const hasCustomAlias = settings.show_alias && !!cleanAlias;
   const hasNick = settings.show_nickname && !!cleanNick;
   const hasDate = settings.show_date;
@@ -1154,315 +1587,6 @@ function formatTopicTitle(nickname, adminAlias, style = "default", customTemplat
       return `${cleanAlias} (${cleanNick})`.slice(0, 100);
   }
 }
-async function authorizeUserAction(db, userHash, action = "send_message") {
-  const user = await db.getUserByHash(userHash);
-  if (user && user.is_banned === 1) {
-    return { authorized: false, reason: "banned" };
-  }
-  return { authorized: true };
-}
-
-// src/telegram.ts
-function escapeHtml(str) {
-  if (!str)
-    return "";
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
-}
-function isUserBlockedBotError(err) {
-  if (!err)
-    return false;
-  const msg = (err?.message || String(err || "")).toLowerCase();
-  return msg.includes("bot was blocked by the user") || msg.includes("user is deactivated") || msg.includes("chat not found") || msg.includes("can't initiate conversation") || msg.includes("kicked from") || msg.includes("chat was deactivated") || msg.includes("have no rights to send a message");
-}
-var TelegramClient = class {
-  constructor(botToken, fetchFn) {
-    this.botToken = botToken;
-    this.fetchFn = fetchFn;
-    this.baseUrl = `https://api.telegram.org/bot${botToken}`;
-  }
-  baseUrl;
-  async call(method, payload, attempt = 0) {
-    const url = `${this.baseUrl}/${method}`;
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 15e3) : null;
-    try {
-      const init = {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: controller?.signal
-      };
-      const response = this.fetchFn ? await this.fetchFn(url, init) : await fetch(url, init);
-      const data = await response.json();
-      if (!data.ok) {
-        const retryAfter = data.parameters?.retry_after;
-        if ((data.error_code === 429 || /Too Many Requests/i.test(data.description || "")) && retryAfter && retryAfter <= 6 && attempt < 2) {
-          console.warn(`Telegram rate limit on [${method}], waiting ${retryAfter}s before auto-retry...`);
-          await new Promise((resolve) => setTimeout(resolve, (retryAfter + 0.5) * 1e3));
-          return await this.call(method, payload, attempt + 1);
-        }
-        console.error(`Telegram API error [${method}]:`, data.description, payload);
-        throw new Error(`Telegram API [${method}] failed: ${data.description}`);
-      }
-      return data.result;
-    } finally {
-      if (timeoutId)
-        clearTimeout(timeoutId);
-    }
-  }
-  /**
-   * دریافت مشخصات ربات (getMe)
-   */
-  async getMe() {
-    return await this.call("getMe", {});
-  }
-  /**
-   * ارسال پیام متنی
-   */
-  async sendMessage(chatId, text, options = {}) {
-    const payload = {
-      chat_id: chatId,
-      text,
-      parse_mode: options.parse_mode || "HTML",
-      reply_markup: options.reply_markup,
-      message_thread_id: options.message_thread_id
-    };
-    const replyMid = options.reply_to_message_id || options.reply_parameters?.message_id;
-    if (replyMid) {
-      payload.reply_to_message_id = replyMid;
-      payload.allow_sending_without_reply = true;
-      payload.reply_parameters = {
-        message_id: replyMid,
-        allow_sending_without_reply: true
-      };
-    }
-    if (options.disable_web_page_preview !== void 0) {
-      payload.disable_web_page_preview = options.disable_web_page_preview;
-      if (options.disable_web_page_preview) {
-        payload.link_preview_options = { is_disabled: true };
-      }
-    }
-    try {
-      return await this.call("sendMessage", payload);
-    } catch (err) {
-      if ((payload.reply_to_message_id || payload.reply_parameters) && err?.message && /message to be replied not found/i.test(err.message)) {
-        delete payload.reply_to_message_id;
-        delete payload.reply_parameters;
-        delete payload.allow_sending_without_reply;
-        return await this.call("sendMessage", payload);
-      }
-      throw err;
-    }
-  }
-  /**
-   * کپی پیام (انتقال انواع مدیا، متن، ویس و... بدون هدر فوروارد)
-   */
-  async copyMessage(chatId, fromChatId, messageId, options = {}) {
-    const payload = {
-      chat_id: chatId,
-      from_chat_id: fromChatId,
-      message_id: messageId,
-      caption: options.caption,
-      parse_mode: options.parse_mode || "HTML",
-      reply_markup: options.reply_markup,
-      message_thread_id: options.message_thread_id
-    };
-    const replyMid = options.reply_to_message_id || options.reply_parameters?.message_id;
-    if (replyMid) {
-      payload.reply_to_message_id = replyMid;
-      payload.allow_sending_without_reply = true;
-      payload.reply_parameters = {
-        message_id: replyMid,
-        allow_sending_without_reply: true
-      };
-    }
-    try {
-      return await this.call("copyMessage", payload);
-    } catch (err) {
-      if ((payload.reply_to_message_id || payload.reply_parameters) && err?.message && /message to be replied not found/i.test(err.message)) {
-        delete payload.reply_to_message_id;
-        delete payload.reply_parameters;
-        delete payload.allow_sending_without_reply;
-        return await this.call("copyMessage", payload);
-      }
-      throw err;
-    }
-  }
-  /**
-   * کپی گروهی پیام‌ها (ارسال آلبوم‌های چندرسانه‌ای اسلایدی - Telegram Bot API 7.0+)
-   */
-  async copyMessages(chatId, fromChatId, messageIds, options = {}) {
-    const payload = {
-      chat_id: chatId,
-      from_chat_id: fromChatId,
-      message_ids: messageIds,
-      message_thread_id: options.message_thread_id
-    };
-    const replyMid = options.reply_to_message_id || options.reply_parameters?.message_id;
-    if (replyMid) {
-      payload.reply_to_message_id = replyMid;
-      payload.allow_sending_without_reply = true;
-      payload.reply_parameters = {
-        message_id: replyMid,
-        allow_sending_without_reply: true
-      };
-    }
-    try {
-      return await this.call("copyMessages", payload);
-    } catch (err) {
-      if (payload.reply_parameters && err?.message && /message to be replied not found/i.test(err.message)) {
-        delete payload.reply_parameters;
-        return await this.call("copyMessages", payload);
-      }
-      throw err;
-    }
-  }
-  /**
-   * ویرایش متن پیام قبلی
-   */
-  async editMessageText(chatId, messageId, text, options = {}) {
-    const payload = {
-      chat_id: chatId,
-      message_id: messageId,
-      text,
-      parse_mode: options.parse_mode || "HTML",
-      reply_markup: options.reply_markup
-    };
-    if (options.disable_web_page_preview !== void 0) {
-      payload.disable_web_page_preview = options.disable_web_page_preview;
-      if (options.disable_web_page_preview) {
-        payload.link_preview_options = { is_disabled: true };
-      }
-    }
-    return await this.call("editMessageText", payload);
-  }
-  /**
-   * ویرایش کپشن رسانه قبلی
-   */
-  async editMessageCaption(chatId, messageId, caption, options = {}) {
-    return await this.call("editMessageCaption", {
-      chat_id: chatId,
-      message_id: messageId,
-      caption,
-      parse_mode: options.parse_mode || "HTML",
-      reply_markup: options.reply_markup
-    });
-  }
-  /**
-   * ویرایش دکمه‌های شیشه‌ای یک پیام
-   */
-  async editMessageReplyMarkup(chatId, messageId, replyMarkup) {
-    return await this.call("editMessageReplyMarkup", {
-      chat_id: chatId,
-      message_id: messageId,
-      reply_markup: replyMarkup
-    });
-  }
-  /**
-   * حذف یک پیام
-   */
-  async deleteMessage(chatId, messageId) {
-    try {
-      return await this.call("deleteMessage", { chat_id: chatId, message_id: messageId });
-    } catch (e) {
-      console.warn("deleteMessage failed or already deleted", e);
-      return false;
-    }
-  }
-  /**
-   * ثبت ری‌اکشن به پیام (Telegram Bot API 7.0+)
-   */
-  async setMessageReaction(chatId, messageId, reactions, isBig = false) {
-    try {
-      return await this.call("setMessageReaction", {
-        chat_id: chatId,
-        message_id: messageId,
-        reaction: reactions,
-        is_big: isBig
-      });
-    } catch (e) {
-      console.warn("setMessageReaction failed:", e);
-      return false;
-    }
-  }
-  /**
-   * پاسخ به دکمه‌های شیشه‌ای اینلاین
-   */
-  async answerCallbackQuery(callbackQueryId, text, showAlert = false) {
-    return await this.call("answerCallbackQuery", {
-      callback_query_id: callbackQueryId,
-      text,
-      show_alert: showAlert
-    });
-  }
-  /**
-   * ساخت تاپیک اختصاصی در سوپرگروه دارای Forum
-   */
-  async createForumTopic(chatId, name) {
-    return await this.call("createForumTopic", {
-      chat_id: chatId,
-      name
-    });
-  }
-  /**
-   * ویرایش نام تاپیک در سوپرگروه دارای Forum
-   */
-  async editForumTopic(chatId, messageThreadId, name) {
-    try {
-      await this.call("editForumTopic", {
-        chat_id: chatId,
-        message_thread_id: messageThreadId,
-        name: name.slice(0, 128)
-      });
-      return true;
-    } catch (e) {
-      console.warn("Failed to edit forum topic:", e);
-      return false;
-    }
-  }
-  /**
-   * دریافت تعداد اعضای گروه (برای بررسی امنیت و تعداد اعضای غریبه)
-   */
-  async getChatMemberCount(chatId) {
-    try {
-      return await this.call("getChatMemberCount", { chat_id: chatId });
-    } catch (e) {
-      console.warn("getChatMemberCount failed:", e);
-      return 2;
-    }
-  }
-  /**
-   * دریافت اطلاعات عضویت کاربر در گروه (جهت تایید ادمین/مالک بودن)
-   */
-  async getChatMember(chatId, userId) {
-    return await this.call("getChatMember", { chat_id: chatId, user_id: userId });
-  }
-  /**
-   * دریافت اطلاعات چت یا سوپرگروه (جهت بررسی وضعیت Forum و تاپیک‌ها)
-   */
-  async getChat(chatId) {
-    return await this.call("getChat", { chat_id: chatId });
-  }
-  /**
-   * تنظیم منوی دستورات رسمی تلگرام (setMyCommands)
-   */
-  async setMyCommands(commands, scope = { type: "default" }) {
-    return await this.call("setMyCommands", {
-      commands,
-      scope
-    });
-  }
-  /**
-   * ثبت وبهوک در سرورهای تلگرام
-   */
-  async setWebhook(url, secretToken) {
-    return await this.call("setWebhook", {
-      url,
-      secret_token: secretToken,
-      allowed_updates: ["message", "edited_message", "callback_query", "message_reaction", "my_chat_member"]
-    });
-  }
-};
 
 // src/crypto.ts
 function toUint8Array(str) {
@@ -1471,20 +1595,31 @@ function toUint8Array(str) {
 function toHex(buffer) {
   return Array.from(new Uint8Array(buffer)).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+var hmacKeyCache = /* @__PURE__ */ new Map();
+var aesKeyCache = /* @__PURE__ */ new Map();
 async function hashUserId(userId, salt) {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    toUint8Array(salt),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  let key = hmacKeyCache.get(salt);
+  if (!key) {
+    key = await crypto.subtle.importKey(
+      "raw",
+      toUint8Array(salt),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    hmacKeyCache.set(salt, key);
+  }
   const signature = await crypto.subtle.sign("HMAC", key, toUint8Array(userId.toString()));
   return toHex(signature);
 }
 async function getAesKey(rawKeyString) {
-  const keyBuffer = await crypto.subtle.digest("SHA-256", toUint8Array(rawKeyString));
-  return crypto.subtle.importKey("raw", keyBuffer, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  let key = aesKeyCache.get(rawKeyString);
+  if (!key) {
+    const keyBuffer = await crypto.subtle.digest("SHA-256", toUint8Array(rawKeyString));
+    key = await crypto.subtle.importKey("raw", keyBuffer, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    aesKeyCache.set(rawKeyString, key);
+  }
+  return key;
 }
 async function encryptTgId(userId, secretKey) {
   const key = await getAesKey(secretKey);
@@ -1568,10 +1703,10 @@ function mainMenuBar() {
 function cancelChatKeyboard(targetNickname, allowChangeNick = false) {
   const rows = [];
   if (allowChangeNick) {
-    rows.push([{ text: "\u270F\uFE0F \u062A\u063A\u06CC\u06CC\u0631 \u0646\u0627\u0645 / \u0644\u0642\u0628 \u0645\u0646", callback_data: "set:nickname" }]);
+    rows.push([{ text: "\u270F\uFE0F \u062A\u063A\u06CC\u06CC\u0631 \u0644\u0642\u0628", callback_data: "set:nickname" }]);
   }
-  const label = targetNickname ? `\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A \u0628\u0627 ${targetNickname}` : "\u274C \u067E\u0627\u06CC\u0627\u0646 \u0645\u06A9\u0627\u0644\u0645\u0647 / \u062E\u0631\u0648\u062C";
-  rows.push([{ text: label, callback_data: "chat:cancel" }]);
+  const label = targetNickname ? `\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A \u0628\u0627 ${targetNickname}` : "\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A";
+  rows.push([{ text: label, callback_data: "chat:cancel", style: "danger" }]);
   return {
     inline_keyboard: rows
   };
@@ -1579,8 +1714,8 @@ function cancelChatKeyboard(targetNickname, allowChangeNick = false) {
 function chatContinuationKeyboard(targetNickname) {
   return {
     inline_keyboard: [
-      [{ text: `\u{1F4AC} \u0627\u062F\u0627\u0645\u0647 \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0628\u0647 ${targetNickname}`, callback_data: "chat:resume" }],
-      [{ text: `\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A \u0628\u0627 ${targetNickname}`, callback_data: "chat:cancel" }]
+      [{ text: `\u{1F4AC} \u0627\u062F\u0627\u0645\u0647 \u0686\u062A \u0628\u0627 ${targetNickname}`, callback_data: "chat:resume", style: "primary" }],
+      [{ text: `\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A`, callback_data: "chat:cancel", style: "danger" }]
     ]
   };
 }
@@ -1589,45 +1724,48 @@ function mainMenuInlineKeyboard(user, botUsername, isAdmin = false, activeChatTa
   const keyboard = [];
   if (activeChatTarget) {
     keyboard.push([
-      { text: `\u{1F4AC} \u0627\u062F\u0627\u0645\u0647 \u0686\u062A \u0628\u0627 ${activeChatTarget.nickname}`, callback_data: "chat:resume" }
+      { text: `\u{1F4AC} \u0627\u062F\u0627\u0645\u0647 \u0686\u062A \u0628\u0627 ${activeChatTarget.nickname}`, callback_data: "chat:resume", style: "primary" }
     ]);
   }
   if (randomChatGlobalEnabled && randomChatUserEnabled) {
     keyboard.push([
-      { text: "\u{1F3B2} \u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC (\u062C\u0633\u062A\u062C\u0648\u06CC \u0647\u0645\u200C\u0635\u062D\u0628\u062A)", callback_data: "random:start" }
+      { text: "\u{1F3B2} \u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC", callback_data: "random:start", style: "success" }
     ]);
   }
   keyboard.push([
-    { text: "\u{1F517} \u0644\u06CC\u0646\u06A9 \u0646\u0627\u0634\u0646\u0627\u0633 \u0645\u0646", callback_data: "menu:link" },
-    { text: "\u{1F465} \u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0645\u0646", callback_data: "menu:contacts" }
+    { text: "\u{1F517} \u0644\u06CC\u0646\u06A9 \u0645\u0646", callback_data: "menu:link" },
+    { text: "\u{1F465} \u0645\u062E\u0627\u0637\u0628\u06CC\u0646", callback_data: "menu:contacts" }
   ]);
   keyboard.push([
-    { text: "\u2699\uFE0F \u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u06A9\u0627\u0631\u0628\u0631\u06CC", callback_data: "menu:settings" },
-    { text: vacationText, callback_data: "menu:vacation" }
+    { text: "\u2699\uFE0F \u062A\u0646\u0638\u06CC\u0645\u0627\u062A", callback_data: "menu:settings" },
+    { text: user.is_vacation === 1 ? "\u25B6\uFE0F \u0622\u0646\u0644\u0627\u06CC\u0646 \u0634\u062F\u0646" : "\u23F8 \u062D\u0627\u0644\u062A \u0627\u0633\u062A\u0631\u0627\u062D\u062A", callback_data: "menu:vacation" }
   ]);
   keyboard.push([
-    { text: "\u2753 \u0631\u0627\u0647\u0646\u0645\u0627 \u0648 \u0627\u0645\u0646\u06CC\u062A", callback_data: "menu:help" },
-    { text: "\u{1F4E2} \u06A9\u0627\u0646\u0627\u0644 \u0645\u0627: @vpnclashfa", url: "https://t.me/vpnclashfa" }
+    { text: "\u2753 \u0631\u0627\u0647\u0646\u0645\u0627", callback_data: "menu:help" },
+    { text: "\u{1F4E2} \u06A9\u0627\u0646\u0627\u0644 \u0645\u0627", url: "https://t.me/vpnclashfa" }
   ]);
   if (isAdmin) {
-    keyboard.push([{ text: "\u{1F6E1} \u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u062F\u0645\u06CC\u0646", callback_data: "admin:panel" }]);
+    keyboard.push([{ text: "\u{1F6E1} \u067E\u0646\u0644 \u0627\u062F\u0645\u06CC\u0646", callback_data: "admin:panel", style: "primary" }]);
   }
   return { inline_keyboard: keyboard };
 }
-function linkManagementKeyboard(token, isActive, botUsername) {
-  const linkParam = token.startsWith("u_") ? token : token;
+function linkManagementKeyboard(token, isActive, botUsername, isCustom = false) {
+  const linkParam = isCustom ? token : token.startsWith("u_") ? token : `u_${token}`;
   const linkUrl = `https://t.me/${botUsername}?start=${linkParam}`;
   return {
     inline_keyboard: [
-      [{ text: "\u{1F4CB} \u0627\u0634\u062A\u0631\u0627\u06A9\u200C\u06AF\u0630\u0627\u0631\u06CC \u062F\u0631 \u062A\u0644\u06AF\u0631\u0627\u0645", url: `https://t.me/share/url?url=${encodeURIComponent(linkUrl)}&text=${encodeURIComponent("\u0628\u0647\u0645 \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u0628\u0641\u0631\u0633\u062A!")}` }],
       [
-        { text: "\u270F\uFE0F \u062A\u0646\u0638\u06CC\u0645 \u0644\u06CC\u0646\u06A9 \u062F\u0644\u062E\u0648\u0627\u0647 (\u0634\u062E\u0635\u06CC\u200C\u0633\u0627\u0632\u06CC)", callback_data: "link:custom" }
+        { text: "\u{1F4CB} \u06A9\u067E\u06CC \u0644\u06CC\u0646\u06A9", copy_text: { text: linkUrl }, style: "primary" },
+        { text: "\u{1F4E4} \u0627\u0634\u062A\u0631\u0627\u06A9\u200C\u06AF\u0630\u0627\u0631\u06CC", url: `https://t.me/share/url?url=${encodeURIComponent(linkUrl)}&text=${encodeURIComponent("\u0628\u0647\u0645 \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u0628\u0641\u0631\u0633\u062A!")}` }
       ],
       [
-        { text: "\u{1F504} \u0633\u0627\u062E\u062A \u0644\u06CC\u0646\u06A9 \u062C\u062F\u06CC\u062F (\u0627\u0628\u0637\u0627\u0644 \u0642\u0628\u0644\u06CC)", callback_data: "link:regen" },
-        { text: isActive ? "\u274C \u063A\u06CC\u0631\u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC \u0644\u06CC\u0646\u06A9" : "\u2705 \u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC \u0644\u06CC\u0646\u06A9", callback_data: "link:toggle" }
+        { text: "\u270F\uFE0F \u0644\u06CC\u0646\u06A9 \u062F\u0644\u062E\u0648\u0627\u0647", callback_data: "link:custom" },
+        { text: "\u{1F504} \u0644\u06CC\u0646\u06A9 \u062C\u062F\u06CC\u062F", callback_data: "link:regen" }
       ],
-      [{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u0646\u0648", callback_data: "menu:main" }]
+      [
+        { text: isActive ? "\u274C \u063A\u06CC\u0631\u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC" : "\u2705 \u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC", callback_data: "link:toggle", style: isActive ? "danger" : "success" },
+        { text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "menu:main" }
+      ]
     ]
   };
 }
@@ -1649,43 +1787,28 @@ function customLinkConfirmKeyboard() {
     ]
   };
 }
-function settingsKeyboard(user, filters, hasConnectedGroup = false, deliveryDest = "pv", botUsername, burstDelaySec = 0, randomChatUserEnabled = false, randomChatGlobalEnabled = false) {
-  const deliveryIcon = user.delivery_mode === "direct" ? "\u26A1\uFE0F \u0645\u0633\u062A\u0642\u06CC\u0645 \u0648 \u0641\u0648\u0631\u06CC" : "\u{1F441} \u0628\u0627 \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646 (\u062A\u0623\u06CC\u06CC\u062F \u0645\u0634\u0627\u0647\u062F\u0647)";
+function settingsKeyboard(user, filters, _hasConnectedGroup = false, _deliveryDest = "pv", _botUsername, burstDelaySec = 0, randomChatUserEnabled = false, randomChatGlobalEnabled = false) {
+  const deliveryIcon = user.delivery_mode === "direct" ? "\u26A1\uFE0F \u0645\u0633\u062A\u0642\u06CC\u0645" : "\u{1F441} \u0628\u0627 \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646";
   const statusIcon = (val) => val === 1 || val === void 0 ? "\u2705" : "\u274C";
+  const protectEnabled = user.protect_content === 1;
+  const privateTopicsEnabled = user.private_topics_enabled === 1;
   const rows = [
     [
-      { text: `\u0644\u0642\u0628 \u0634\u0645\u0627: ${user.nickname} (\u0648\u06CC\u0631\u0627\u06CC\u0634)`, callback_data: "set:nickname" }
+      { text: `\u{1F3AD} \u0644\u0642\u0628: ${user.nickname}`, callback_data: "set:nickname" },
+      { text: `\u{1F4E8} \u0627\u0631\u0633\u0627\u0644: ${deliveryIcon}`, callback_data: "set:delivery" }
     ],
     [
-      { text: `\u062D\u0627\u0644\u062A \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u0645\u0646: ${deliveryIcon}`, callback_data: "set:delivery" }
+      { text: "\u{1F4CB} \u0633\u0631\u0628\u0631\u06AF \u067E\u06CC\u0627\u0645\u200C\u0647\u0627", callback_data: "set:msg_format" },
+      { text: `\u{1F6E1} \u0636\u062F \u0641\u0648\u0631\u0648\u0627\u0631\u062F: ${protectEnabled ? "\u0631\u0648\u0634\u0646 \u2705" : "\u062E\u0627\u0645\u0648\u0634 \u274C"}`, callback_data: "set:protect_content" }
     ],
     [
-      { text: "\u{1F4CB} \u0642\u0627\u0644\u0628 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A\u06CC (\u0633\u0631\u0628\u0631\u06AF\u060C \u0646\u0627\u0645 \u0648 \u062A\u0627\u0631\u06CC\u062E)", callback_data: "set:msg_format" }
+      { text: `\u{1F5C2} \u062A\u0627\u067E\u06CC\u06A9\u200C\u0628\u0646\u062F\u06CC \u067E\u06CC\u200C\u0648\u06CC: ${privateTopicsEnabled ? "\u0631\u0648\u0634\u0646 \u2705" : "\u062E\u0627\u0645\u0648\u0634 \u274C"}`, callback_data: "set:private_topics" }
     ]
   ];
-  if (hasConnectedGroup) {
-    const destLabel = deliveryDest === "group" ? "\u{1F465} \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631 (\u0641\u0639\u0627\u0644)" : "\u{1F464} \u067E\u06CC\u200C\u0648\u06CC \u0631\u0628\u0627\u062A (\u0641\u0639\u0627\u0644)";
+  if (privateTopicsEnabled) {
     rows.push([
-      { text: `\u{1F4CD} \u0645\u0642\u0635\u062F \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A\u06CC: ${destLabel}`, callback_data: "set:toggle_dest" }
+      { text: "\u{1F3F7} \u0641\u0631\u0645\u062A \u0639\u0646\u0648\u0627\u0646 \u062A\u0627\u067E\u06CC\u06A9\u200C\u0647\u0627", callback_data: "set:topic_style" }
     ]);
-    rows.push([
-      { text: "\u{1F3F7} \u062A\u0646\u0638\u06CC\u0645 \u0641\u0631\u0645\u062A \u0639\u0646\u0648\u0627\u0646 \u062A\u0627\u067E\u06CC\u06A9\u200C\u0647\u0627", callback_data: "set:topic_style" }
-    ]);
-    if (botUsername) {
-      rows.push([
-        { text: "\u2795 \u0627\u062A\u0635\u0627\u0644 \u0628\u0647 \u06CC\u06A9 \u06AF\u0631\u0648\u0647 \u062F\u06CC\u06AF\u0631", url: `https://t.me/${botUsername}?startgroup=connect` },
-        { text: "\u2753 \u0631\u0627\u0647\u0646\u0645\u0627 \u0648 \u062F\u0633\u062A\u0648\u0631\u0627\u062A \u06AF\u0631\u0648\u0647", callback_data: "group:guide" }
-      ]);
-    }
-  } else {
-    if (botUsername) {
-      rows.push([
-        { text: "\u{1F465} \u0641\u0639\u0627\u0644\u200C\u0633\u0627\u0632\u06CC \u062F\u0631 \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631 (\u0627\u062A\u0635\u0627\u0644 \u0641\u0631\u0648\u0645)", url: `https://t.me/${botUsername}?startgroup=connect` }
-      ]);
-      rows.push([
-        { text: "\u2753 \u0631\u0627\u0647\u0646\u0645\u0627\u06CC \u0627\u062A\u0635\u0627\u0644 \u0628\u0647 \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631", callback_data: "group:guide" }
-      ]);
-    }
   }
   rows.push(
     [
@@ -1765,23 +1888,23 @@ function topicStyleSettingsKeyboard(currentStyle = "default") {
     ]
   };
 }
-function messageActionsKeyboard(targetToken, messageId, options = {}) {
-  const blockText = options.isBlocked ? "\u{1F513} \u0631\u0641\u0639 \u0645\u0633\u062F\u0648\u062F\u06CC" : "\u{1F512} \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0646";
-  const blockAction = options.isBlocked ? `unblock:${targetToken}` : `block:${targetToken}`;
+function messageActionsKeyboard(targetRef, messageId, options = {}) {
+  const blockText = options.isBlocked ? "\u{1F513} \u0631\u0641\u0639 \u0645\u0633\u062F\u0648\u062F\u06CC" : "\u{1F6AB} \u0645\u0633\u062F\u0648\u062F\u0633\u0627\u0632\u06CC";
+  const blockAction = options.isBlocked ? `unblock:${targetRef}` : `block:${targetRef}`;
   const noteText = "\u{1F4CC} \u06CC\u0627\u062F\u062F\u0627\u0634\u062A";
-  const noteAction = `note_menu:${targetToken}`;
-  const aliasText = options.hasAlias ? "\u{1F3F7} \u0648\u06CC\u0631\u0627\u06CC\u0634 \u0646\u0627\u0645" : "\u{1F3F7} \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC \u0645\u062E\u0627\u0637\u0628";
-  const replyText = options.senderDisplayName ? `\u2328\uFE0F \u067E\u0627\u0633\u062E \u0628\u0647 ${options.senderDisplayName.slice(0, 22)}` : "\u2328\uFE0F \u0627\u0631\u0633\u0627\u0644 \u067E\u0627\u0633\u062E";
+  const noteAction = `note_menu:${targetRef}`;
+  const aliasText = options.hasAlias ? "\u{1F3F7} \u0648\u06CC\u0631\u0627\u06CC\u0634 \u0646\u0627\u0645" : "\u{1F3F7} \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC";
+  const replyText = options.senderDisplayName ? `\u2328\uFE0F \u067E\u0627\u0633\u062E \u0628\u0647 ${options.senderDisplayName.slice(0, 18)}` : "\u2328\uFE0F \u067E\u0627\u0633\u062E";
   return {
     inline_keyboard: [
-      [{ text: replyText, callback_data: `reply:${targetToken}:${messageId}` }],
+      [{ text: replyText, callback_data: `reply:${targetRef}:${messageId}`, style: "primary" }],
       [
-        { text: aliasText, callback_data: `alias:${targetToken}` },
+        { text: aliasText, callback_data: `alias:${targetRef}` },
         { text: noteText, callback_data: noteAction }
       ],
       [
-        { text: blockText, callback_data: blockAction },
-        { text: "\u{1F6A8} \u06AF\u0632\u0627\u0631\u0634 \u062A\u062E\u0644\u0641", callback_data: `report:${targetToken}:${messageId}` }
+        { text: blockText, callback_data: blockAction, style: options.isBlocked ? "success" : "danger" },
+        { text: "\u{1F6A8} \u06AF\u0632\u0627\u0631\u0634", callback_data: `report:${targetRef}:${messageId}` }
       ]
     ]
   };
@@ -1839,15 +1962,15 @@ function peekActionsKeyboard(senderToken, unopenedCount) {
   }
   return { inline_keyboard: rows };
 }
-function messageSentConfirmationKeyboard(srcMsgId, targetToken, targetNickname) {
+function messageSentConfirmationKeyboard(srcMsgId, targetRef, targetNickname) {
   return {
     inline_keyboard: [
-      [{ text: "\u{1F5D1} \u062D\u0630\u0641 \u067E\u06CC\u0627\u0645 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644", callback_data: `del:${srcMsgId}` }],
-      [{ text: `\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A \u0628\u0627 ${targetNickname}`, callback_data: `chat:end:${targetToken}` }]
+      [{ text: "\u{1F5D1} \u062D\u0630\u0641 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644", callback_data: `del:${srcMsgId}`, style: "danger" }],
+      [{ text: `\u274C \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A \u0628\u0627 ${targetNickname}`, callback_data: `chat:end:${targetRef}` }]
     ]
   };
 }
-function adminPanelKeyboard2(shieldEnabled, shieldRate, botMode = "public", randomChatGlobalEnabled = false) {
+function adminPanelKeyboard(shieldEnabled, shieldRate, botMode = "public", randomChatGlobalEnabled = false) {
   const modeText = botMode === "admin_only" ? "\u{1F512} \u062D\u0627\u0644\u062A \u0631\u0628\u0627\u062A: \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u0627\u062F\u0645\u06CC\u0646 (\u062A\u063A\u06CC\u06CC\u0631)" : "\u{1F310} \u062D\u0627\u0644\u062A \u0631\u0628\u0627\u062A: \u0639\u0645\u0648\u0645\u06CC \u0648 \u0647\u0645\u06AF\u0627\u0646\u06CC (\u062A\u063A\u06CC\u06CC\u0631)";
   return {
     inline_keyboard: [
@@ -1883,11 +2006,11 @@ function randomChatSessionKeyboard() {
   return {
     inline_keyboard: [
       [
-        { text: "\u23F9 \u0642\u0637\u0639 \u0686\u062A", callback_data: "random:stop" },
-        { text: "\u23ED \u0646\u0641\u0631 \u0628\u0639\u062F\u06CC", callback_data: "random:next" }
+        { text: "\u23F9 \u0642\u0637\u0639 \u0686\u062A", callback_data: "random:stop", style: "danger" },
+        { text: "\u23ED \u0646\u0641\u0631 \u0628\u0639\u062F\u06CC", callback_data: "random:next", style: "primary" }
       ],
       [
-        { text: "\u{1F6AB} \u0628\u0644\u0627\u06A9 (\u0639\u062F\u0645 \u067E\u06CC\u0634\u0646\u0647\u0627\u062F \u0645\u062C\u062F\u062F)", callback_data: "random:block" }
+        { text: "\u{1F6AB} \u0628\u0644\u0627\u06A9 \u0647\u0645\u200C\u0635\u062D\u0628\u062A", callback_data: "random:block", style: "danger" }
       ]
     ]
   };
@@ -1895,8 +2018,8 @@ function randomChatSessionKeyboard() {
 function randomChatEndedKeyboard() {
   return {
     inline_keyboard: [
-      [{ text: "\u{1F3B2} \u06CC\u0627\u0641\u062A\u0646 \u0647\u0645\u200C\u0635\u062D\u0628\u062A \u062C\u062F\u06CC\u062F", callback_data: "random:start" }],
-      [{ text: "\u{1F3E0} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u0646\u0648\u06CC \u0627\u0635\u0644\u06CC", callback_data: "menu:main" }]
+      [{ text: "\u{1F3B2} \u0647\u0645\u200C\u0635\u062D\u0628\u062A \u062C\u062F\u06CC\u062F", callback_data: "random:start", style: "success" }],
+      [{ text: "\u{1F3E0} \u0645\u0646\u0648\u06CC \u0627\u0635\u0644\u06CC", callback_data: "menu:main" }]
     ]
   };
 }
@@ -1926,25 +2049,25 @@ function contactsListKeyboard(contacts, isGroupThread = false) {
       { text: `\u{1F464} ${c.label}`, callback_data: `contact_manage:${c.token}` }
     ]);
   }
-  rows.push([{ text: "\u{1F9F9} \u067E\u0627\u06A9\u0633\u0627\u0632\u06CC \u06A9\u0627\u0645\u0644 \u0647\u0645\u0647 \u0645\u062E\u0627\u0637\u0628\u06CC\u0646", callback_data: "contacts_clear" }]);
+  rows.push([{ text: "\u{1F9F9} \u067E\u0627\u06A9\u0633\u0627\u0632\u06CC \u0647\u0645\u0647", callback_data: "contacts_clear", style: "danger" }]);
   if (!isGroupThread) {
-    rows.push([{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u0646\u0648", callback_data: "menu:main" }]);
+    rows.push([{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "menu:main" }]);
   }
   return { inline_keyboard: rows };
 }
-function contactManagementKeyboard(targetToken) {
+function contactManagementKeyboard(targetRef) {
   return {
     inline_keyboard: [
       [
-        { text: "\u{1F4AC} \u0634\u0631\u0648\u0639 \u0686\u062A", callback_data: `contact_chat:${targetToken}` },
-        { text: "\u{1F3F7} \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC", callback_data: `alias:${targetToken}` }
+        { text: "\u{1F4AC} \u0634\u0631\u0648\u0639 \u0686\u062A", callback_data: `contact_chat:${targetRef}`, style: "primary" },
+        { text: "\u{1F3F7} \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC", callback_data: `alias:${targetRef}` }
       ],
       [
-        { text: "\u{1F4CC} \u06CC\u0627\u062F\u062F\u0627\u0634\u062A", callback_data: `note_menu:${targetToken}` },
-        { text: "\u{1F5D1} \u062D\u0630\u0641 \u0627\u0632 \u0645\u062E\u0627\u0637\u0628\u06CC\u0646", callback_data: `contact_del:${targetToken}` }
+        { text: "\u{1F4CC} \u06CC\u0627\u062F\u062F\u0627\u0634\u062A", callback_data: `note_menu:${targetRef}` },
+        { text: "\u{1F5D1} \u062D\u0630\u0641 \u0645\u062E\u0627\u0637\u0628", callback_data: `contact_del:${targetRef}`, style: "danger" }
       ],
       [
-        { text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u062E\u0627\u0637\u0628\u06CC\u0646", callback_data: "menu:contacts" },
+        { text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "menu:contacts" },
         { text: "\u274C \u0628\u0633\u062A\u0646", callback_data: "close_msg" }
       ]
     ]
@@ -1992,280 +2115,32 @@ async function handleMessage(msg, env, db, tg) {
   const rawCmd = text.split(/\s+/)[0] || "";
   const cleanCmd = rawCmd.split("@")[0].toLowerCase();
   const chatType = msg.chat.type;
-  if (chatType === "supergroup" || chatType === "group") {
-    const auth = await authorizeUserAction(db, userHash, "interact_group");
-    if (!auth.authorized) {
-      return;
-    }
-    if (cleanCmd === "/connect" || cleanCmd === "/setgroup") {
-      try {
-        const member = await tg.getChatMember(msg.chat.id, from.id);
-        if (member.status !== "administrator" && member.status !== "creator") {
-          await tg.sendMessage(msg.chat.id, "\u274C \u0641\u0642\u0637 \u0645\u062F\u06CC\u0631\u0627\u0646 \u06AF\u0631\u0648\u0647 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u0646\u062F \u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0631\u0627 \u0627\u062C\u0631\u0627 \u06A9\u0646\u0646\u062F.");
-          return;
-        }
-        try {
-          const chatInfo = await tg.getChat(msg.chat.id);
-          if (chatInfo.is_forum === false) {
-            await tg.sendMessage(
-              msg.chat.id,
-              "\u26A0\uFE0F <b>\u0642\u0627\u0628\u0644\u06CC\u062A \u062A\u0627\u067E\u06CC\u06A9\u200C\u0647\u0627 (Topics) \u062F\u0631 \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0641\u0639\u0627\u0644 \u0646\u06CC\u0633\u062A!</b>\n\n\u0628\u0631\u0627\u06CC \u0627\u06CC\u0646\u06A9\u0647 \u0631\u0628\u0627\u062A \u0628\u062A\u0648\u0627\u0646\u062F \u0628\u0631\u0627\u06CC \u0647\u0631 \u0641\u0631\u062F \u0646\u0627\u0634\u0646\u0627\u0633 \u06CC\u06A9 \u062A\u0627\u067E\u06CC\u06A9 \u062C\u062F\u0627\u06AF\u0627\u0646\u0647 \u0628\u0633\u0627\u0632\u062F:\n\u06F1. \u0648\u0627\u0631\u062F <b>\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u06AF\u0631\u0648\u0647 (Group Settings)</b> \u0634\u0648\u06CC\u062F.\n\u06F2. \u06AF\u0632\u06CC\u0646\u0647 <b>Topics</b> \u0631\u0627 \u0631\u0648\u0634\u0646 (ON) \u06A9\u0646\u06CC\u062F.\n\u06F3. \u0633\u067E\u0633 \u0645\u062C\u062F\u062F\u0627\u064B \u062F\u0633\u062A\u0648\u0631 <code>/connect</code> \u0631\u0627 \u0627\u0631\u0633\u0627\u0644 \u0646\u0645\u0627\u06CC\u06CC\u062F."
-            );
-            return;
-          }
-        } catch (infoErr) {
-          console.warn("Could not inspect chat is_forum:", infoErr);
-        }
-        try {
-          const me = await tg.getMe();
-          const botMember = await tg.getChatMember(msg.chat.id, me.id);
-          if (botMember.status !== "administrator") {
-            await tg.sendMessage(
-              msg.chat.id,
-              "\u26A0\uFE0F <b>\u0631\u0628\u0627\u062A \u0647\u0646\u0648\u0632 \u0627\u062F\u0645\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0646\u0634\u062F\u0647 \u0627\u0633\u062A!</b>\n\u0644\u0637\u0641\u0627\u064B \u0627\u0628\u062A\u062F\u0627 \u0631\u0628\u0627\u062A \u0631\u0627 \u0628\u0647 \u0639\u0646\u0648\u0627\u0646 \u0645\u062F\u06CC\u0631 (Admin) \u06AF\u0631\u0648\u0647 \u0627\u0636\u0627\u0641\u0647 \u06A9\u0631\u062F\u0647 \u0648 \u062F\u0633\u062A\u0631\u0633\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A \u062A\u0627\u067E\u06CC\u06A9\u200C\u0647\u0627 (Manage Topics) \u0631\u0627 \u0628\u0647 \u0622\u0646 \u0628\u062F\u0647\u06CC\u062F."
-            );
-            return;
-          }
-        } catch (botErr) {
-          console.warn("Could not check bot admin status:", botErr);
-        }
-        let user2 = await db.getUserByHash(userHash);
-        if (!user2) {
-          const encryptedId = await encryptTgId(from.id, env.AES_KEY);
-          const initialNickname = generateRandomNickname();
-          const linkToken = generateRandomToken(12);
-          user2 = await db.createUser(
-            userHash,
-            encryptedId,
-            initialNickname,
-            linkToken,
-            env.DEFAULT_DELIVERY_MODE || "direct",
-            "group"
-          );
-        }
-        await db.connectUserGroup(userHash, msg.chat.id);
-        await db.setDeliveryDestination(userHash, "group");
-        const memberCount = await tg.getChatMemberCount(msg.chat.id);
-        let warning = "";
-        if (memberCount > 2) {
-          warning = `
-
-\u26A0\uFE0F <b>\u062A\u0648\u062C\u0647:</b> \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u062F\u0627\u0631\u0627\u06CC <b>${memberCount} \u0639\u0636\u0648</b> \u0627\u0633\u062A. \u0631\u0628\u0627\u062A \u0642\u0628\u0644 \u0627\u0632 \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u062A\u0648\u0633\u0637 \u0627\u0641\u0631\u0627\u062F \u0646\u0627\u0634\u0646\u0627\u0633\u060C \u0628\u0647 \u0622\u0646\u200C\u0647\u0627 \u0627\u0637\u0644\u0627\u0639 \u062E\u0648\u0627\u0647\u062F \u062F\u0627\u062F \u06A9\u0647 \u067E\u06CC\u0627\u0645\u0634\u0627\u0646 \u062F\u0631 \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0646\u0645\u0627\u06CC\u0634 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F.`;
-        }
-        await tg.sendMessage(
-          msg.chat.id,
-          `\u2705 <b>\u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647 \u0644\u06CC\u0646\u06A9 \u0646\u0627\u0634\u0646\u0627\u0633 \u0634\u0645\u0627 \u0645\u062A\u0635\u0644 \u0634\u062F!</b>
-\u0627\u0632 \u0627\u06CC\u0646 \u067E\u0633 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC\u06CC \u06A9\u0647 \u0628\u0647 \u0644\u06CC\u0646\u06A9 \u0634\u0645\u0627 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u0646\u062F\u060C \u0628\u0647 \u0635\u0648\u0631\u062A \u062A\u0627\u067E\u06CC\u06A9 \u062C\u062F\u0627\u06AF\u0627\u0646\u0647 \u062F\u0631 \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u062F\u0631\u06CC\u0627\u0641\u062A \u062E\u0648\u0627\u0647\u0646\u062F \u0634\u062F.${warning}
-
-\u{1F4A1} \u0647\u0645\u0686\u0646\u06CC\u0646 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u0627\u0632 \u0628\u062E\u0634 \u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u0631\u0628\u0627\u062A \u062F\u0631 \u067E\u06CC\u200C\u0648\u06CC\u060C \u0645\u0642\u0635\u062F \u062F\u0631\u06CC\u0627\u0641\u062A \u067E\u06CC\u0627\u0645\u200C\u0647\u0627 \u0631\u0627 \u0628\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0648 \u067E\u06CC\u200C\u0648\u06CC \u062C\u0627\u0628\u062C\u0627 \u06A9\u0646\u06CC\u062F.`
-        );
-      } catch (e) {
-        console.error("Error connecting group:", e);
-        await tg.sendMessage(
-          msg.chat.id,
-          "\u274C \u0627\u062A\u0635\u0627\u0644 \u06AF\u0631\u0648\u0647 \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F. \u0644\u0637\u0641\u0627\u064B \u0627\u0637\u0645\u06CC\u0646\u0627\u0646 \u062D\u0627\u0635\u0644 \u06A9\u0646\u06CC\u062F \u0631\u0628\u0627\u062A \u0627\u062F\u0645\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0627\u0633\u062A \u0648 \u062F\u0633\u062A\u0631\u0633\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A \u062A\u0627\u067E\u06CC\u06A9\u200C\u0647\u0627 (Manage Topics) \u0631\u0627 \u062F\u0627\u0631\u062F."
-        );
-      }
-      return;
-    }
-    if (cleanCmd === "/disconnect") {
-      await db.disconnectUserGroup(userHash);
-      await db.setDeliveryDestination(userHash, "pv");
-      await tg.sendMessage(
-        msg.chat.id,
-        "\u2705 \u0627\u062A\u0635\u0627\u0644 \u06AF\u0631\u0648\u0647 \u0642\u0637\u0639 \u0634\u062F. \u0627\u0632 \u0627\u06CC\u0646 \u067E\u0633 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u0646\u0627\u0634\u0646\u0627\u0633 \u0645\u062C\u062F\u062F\u0627\u064B \u0628\u0647 \u067E\u06CC\u200C\u0648\u06CC \u0634\u0645\u0627 \u062F\u0631 \u0631\u0628\u0627\u062A \u0627\u0631\u0633\u0627\u0644 \u062E\u0648\u0627\u0647\u0646\u062F \u0634\u062F."
-      );
-      return;
-    }
-    if (cleanCmd === "/status") {
-      const conn = await db.getUserConnectedGroup(userHash);
-      const isThisGroup = conn && conn.group_id === msg.chat.id && conn.is_active === 1;
-      await tg.sendMessage(
-        msg.chat.id,
-        isThisGroup ? "\u2705 \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0628\u0647 \u062D\u0633\u0627\u0628 \u0634\u0645\u0627 \u0645\u062A\u0635\u0644 \u0648 \u0641\u0639\u0627\u0644 \u0627\u0633\u062A." : "\u2139\uFE0F \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0628\u0647 \u062D\u0633\u0627\u0628 \u0634\u0645\u0627 \u0645\u062A\u0635\u0644 \u0646\u06CC\u0633\u062A. \u0628\u0631\u0627\u06CC \u0627\u062A\u0635\u0627\u0644 \u062F\u0633\u062A\u0648\u0631 /connect \u0631\u0627 \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646\u06CC\u062F."
-      );
-      return;
-    }
-    if (msg.message_thread_id) {
-      const threadId = msg.message_thread_id;
-      const mapping = await db.getTopicMapping(msg.chat.id, threadId);
-      if (mapping) {
-        const targetUser = await db.getUserByHash(mapping.sender_hash);
-        if (cleanCmd === "/info" && targetUser) {
-          const note = await db.getNote(userHash, mapping.sender_hash);
-          const isBlocked = await db.isBlocked(userHash, mapping.sender_hash);
-          const aliasStr = note?.admin_alias ? `<b>${note.admin_alias}</b>` : "<i>(\u062A\u0639\u06CC\u06CC\u0646 \u0646\u0634\u062F\u0647)</i>";
-          const noteStr = note?.note_text ? `<b>${note.note_text}</b>` : "<i>(\u062B\u0628\u062A \u0646\u0634\u062F\u0647)</i>";
-          const statusStr = isBlocked ? "\u{1F534} \u0645\u0633\u062F\u0648\u062F (\u0628\u0644\u0627\u06A9)" : "\u{1F7E2} \u0641\u0639\u0627\u0644 \u0648 \u0645\u062C\u0627\u0632";
-          const infoTxt = `\u{1F464} <b>\u0627\u0637\u0644\u0627\u0639\u0627\u062A \u0645\u062E\u0627\u0637\u0628 \u0646\u0627\u0634\u0646\u0627\u0633 \u0627\u06CC\u0646 \u062A\u0627\u067E\u06CC\u06A9:</b>
-
-\u{1F3F7} <b>\u0644\u0642\u0628 \u06A9\u0627\u0631\u0628\u0631:</b> <code>${targetUser.nickname}</code>
-\u{1F4CC} <b>\u0646\u0627\u0645 \u0627\u0646\u062A\u062E\u0627\u0628\u06CC \u0634\u0645\u0627:</b> ${aliasStr}
-\u{1F4DD} <b>\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647:</b> ${noteStr}
-\u{1F512} <b>\u0648\u0636\u0639\u06CC\u062A \u0627\u0631\u0633\u0627\u0644:</b> ${statusStr}
-
-\u{1F4A1} \u0628\u0631\u0627\u06CC \u062A\u063A\u06CC\u06CC\u0631 \u0646\u0627\u0645 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u0627\u0632 \u062F\u0633\u062A\u0648\u0631 <code>/alias [\u0646\u0627\u0645 \u062C\u062F\u06CC\u062F]</code> \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u06A9\u0646\u06CC\u062F.`;
-          await tg.sendMessage(msg.chat.id, infoTxt, {
-            message_thread_id: threadId,
-            reply_markup: messageActionsKeyboard(targetUser.link_token, msg.message_id, {
-              isBlocked,
-              hasNote: !!note?.note_text,
-              hasAlias: !!note?.admin_alias
-            })
-          });
-          return;
-        }
-        if ((cleanCmd === "/alias" || cleanCmd === "/name") && targetUser) {
-          const parts = text.split(/\s+/).slice(1);
-          const newAlias = parts.join(" ").trim();
-          if (!newAlias) {
-            await tg.sendMessage(
-              msg.chat.id,
-              "\u{1F4A1} \u0644\u0637\u0641\u0627\u064B \u0646\u0627\u0645 \u0645\u0648\u0631\u062F\u0646\u0638\u0631 \u0631\u0627 \u0647\u0645\u0631\u0627\u0647 \u062F\u0633\u062A\u0648\u0631 \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F. \u0645\u062B\u0627\u0644:\n<code>/alias \u0639\u0644\u06CC \u0647\u0645\u06A9\u0627\u0631</code>\n\u0628\u0631\u0627\u06CC \u062D\u0630\u0641 \u0646\u0627\u0645 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC: <code>/alias \u062D\u0630\u0641</code>",
-              { message_thread_id: threadId }
-            );
-            return;
-          }
-          if (newAlias === "\u062D\u0630\u0641") {
-            await db.saveAdminAlias(userHash, mapping.sender_hash, "");
-            const defaultTitle = `\u{1F4AC} \u0646\u0627\u0634\u0646\u0627\u0633: ${targetUser.nickname}`.slice(0, 100);
-            await tg.editForumTopic(msg.chat.id, threadId, defaultTitle).catch(() => {
-            });
-            await tg.sendMessage(msg.chat.id, `\u2705 \u0646\u0627\u0645 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u062D\u0630\u0641 \u0634\u062F. \u0639\u0646\u0648\u0627\u0646 \u062A\u0627\u067E\u06CC\u06A9 \u0628\u0647 \xAB${defaultTitle}\xBB \u0628\u0627\u0632\u06AF\u0634\u062A.`, { message_thread_id: threadId });
-            return;
-          }
-          await db.saveAdminAlias(userHash, mapping.sender_hash, newAlias);
-          const updatedTitle = `${newAlias} | ${targetUser.nickname}`.slice(0, 100);
-          await tg.editForumTopic(msg.chat.id, threadId, updatedTitle).catch(() => {
-          });
-          await tg.sendMessage(msg.chat.id, `\u2705 \u0646\u0627\u0645 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u0645\u062E\u0627\u0637\u0628 \u0628\u0647 <b>\xAB${newAlias}\xBB</b> \u062A\u0646\u0638\u06CC\u0645 \u0634\u062F \u0648 \u0639\u0646\u0648\u0627\u0646 \u062A\u0627\u067E\u06CC\u06A9 \u0628\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u06AF\u0631\u062F\u06CC\u062F.`, { message_thread_id: threadId });
-          return;
-        }
-        if (cleanCmd === "/note" && targetUser) {
-          const noteContent = text.split(/\s+/).slice(1).join(" ").trim();
-          if (!noteContent) {
-            const currentNote = await db.getNote(userHash, mapping.sender_hash);
-            if (currentNote?.note_text) {
-              await tg.sendMessage(
-                msg.chat.id,
-                `\u{1F4CC} <b>\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0634\u0645\u0627 \u0628\u0631\u0627\u06CC \xAB${targetUser.nickname}\xBB:</b>
-
-<blockquote>${escapeHtml2(currentNote.note_text)}</blockquote>
-
-\u{1F512} <i>(\u0627\u06CC\u0646 \u067E\u06CC\u0627\u0645 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`,
-                {
-                  message_thread_id: threadId,
-                  reply_markup: noteDetailsKeyboard(targetUser.link_token)
-                }
-              );
-            } else {
-              await tg.sendMessage(
-                msg.chat.id,
-                `\u{1F4CC} <b>\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0628\u0631\u0627\u06CC \xAB${targetUser.nickname}\xBB:</b>
-
-\u0647\u0646\u0648\u0632 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A\u06CC \u062B\u0628\u062A \u0646\u06A9\u0631\u062F\u0647\u200C\u0627\u06CC\u062F. \u0628\u0627 \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u06CC\u0627 \u0627\u0631\u0633\u0627\u0644 \u062F\u0633\u062A\u0648\u0631 \u0632\u06CC\u0631 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0628\u0646\u0648\u06CC\u0633\u06CC\u062F:
-<code>/note \u0645\u062A\u0646_\u06CC\u0627\u062F\u062F\u0627\u0634\u062A</code>
-
-\u{1F512} <i>(\u0627\u06CC\u0646 \u067E\u06CC\u0627\u0645 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`,
-                {
-                  message_thread_id: threadId,
-                  reply_markup: noteEmptyKeyboard(targetUser.link_token)
-                }
-              );
-            }
-            return;
-          }
-          if (noteContent === "\u062D\u0630\u0641" || noteContent.toLowerCase() === "clear") {
-            await db.deleteNote(userHash, mapping.sender_hash);
-            await tg.sendMessage(
-              msg.chat.id,
-              `\u{1F5D1} \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0628\u0631\u0627\u06CC \xAB${targetUser.nickname}\xBB \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062D\u0630\u0641 \u0634\u062F.
-\u{1F512} <i>(\u0627\u06CC\u0646 \u067E\u06CC\u0627\u0645 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`,
-              {
-                message_thread_id: threadId,
-                reply_markup: noteDeletedKeyboard(targetUser.link_token)
-              }
-            );
-            return;
-          }
-          await db.saveNote(userHash, mapping.sender_hash, noteContent);
-          await tg.sendMessage(
-            msg.chat.id,
-            `\u2705 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0634\u0645\u0627 \u0628\u0631\u0627\u06CC <b>${targetUser.nickname}</b> \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062B\u0628\u062A \u0634\u062F:
-
-<blockquote>${escapeHtml2(noteContent)}</blockquote>
-
-\u{1F512} <i>(\u0627\u06CC\u0646 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u06A9\u0627\u0645\u0644\u0627\u064B \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0627\u0633\u062A \u0648 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`,
-            {
-              message_thread_id: threadId,
-              reply_markup: noteDetailsKeyboard(targetUser.link_token)
-            }
-          );
-          return;
-        }
-        if ((cleanCmd === "/block" || cleanCmd === "/unblock") && targetUser) {
-          const shouldBlock = cleanCmd === "/block";
-          if (shouldBlock) {
-            await db.addBlock(userHash, mapping.sender_hash);
-          } else {
-            await db.removeBlock(userHash, mapping.sender_hash);
-          }
-          await tg.sendMessage(
-            msg.chat.id,
-            shouldBlock ? "\u{1F512} \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0645\u0633\u062F\u0648\u062F \u0634\u062F \u0648 \u062F\u06CC\u06AF\u0631 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u0627\u0648 \u062F\u0631\u06CC\u0627\u0641\u062A \u0646\u062E\u0648\u0627\u0647\u062F \u0634\u062F." : "\u{1F513} \u0645\u0633\u062F\u0648\u062F\u06CC \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0631\u0641\u0639 \u0634\u062F \u0648 \u0645\u062C\u062F\u062F\u0627\u064B \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0628\u0647 \u0634\u0645\u0627 \u067E\u06CC\u0627\u0645 \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646\u062F.",
-            { message_thread_id: threadId }
-          );
-          return;
-        }
-      }
-    }
-    const inTopicCommands = ["/info", "/alias", "/name", "/note", "/block", "/unblock"];
-    if (inTopicCommands.includes(cleanCmd)) {
-      await tg.sendMessage(
-        msg.chat.id,
-        "\u26A0\uFE0F <b>\u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0641\u0642\u0637 \u062F\u0627\u062E\u0644 \u062A\u0627\u067E\u06CC\u06A9\u200C\u0647\u0627\u06CC \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0646\u0627\u0634\u0646\u0627\u0633 \u0642\u0627\u0628\u0644 \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u0627\u0633\u062A.</b>\n\n\u0647\u0646\u06AF\u0627\u0645\u06CC \u06A9\u0647 \u067E\u06CC\u0627\u0645\u06CC \u0627\u0632 \u06CC\u06A9 \u0641\u0631\u062F \u0646\u0627\u0634\u0646\u0627\u0633 \u062F\u0631 \u06AF\u0631\u0648\u0647 \u062F\u0631\u06CC\u0627\u0641\u062A \u06A9\u0631\u062F\u06CC\u062F\u060C \u0648\u0627\u0631\u062F \u062A\u0627\u067E\u06CC\u06A9 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u0627\u0648 \u0634\u062F\u0647 \u0648 \u0627\u06CC\u0646 \u062F\u0633\u062A\u0648\u0631 \u0631\u0627 \u0627\u0631\u0633\u0627\u0644 \u0641\u0631\u0645\u0627\u06CC\u06CC\u062F.",
-        { message_thread_id: msg.message_thread_id }
-      );
-      return;
-    }
-    if (cleanCmd === "/mylink") {
-      let u = await db.getUserByHash(userHash);
-      if (u) {
-        const linkUrl = `https://t.me/${env.BOT_USERNAME}?start=u_${u.link_token}`;
-        await tg.sendMessage(
-          msg.chat.id,
-          `\u{1F517} <b>\u0644\u06CC\u0646\u06A9 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u0634\u0645\u0627:</b>
-
-<code>${linkUrl}</code>`,
-          { message_thread_id: msg.message_thread_id }
-        );
-      }
-      return;
-    }
-    if (cleanCmd === "/contacts") {
-      await showContactsList(msg.chat.id, userHash, db, tg, msg.message_thread_id);
-      return;
-    }
-    if (cleanCmd === "/settings") {
-      const u = await db.getUserByHash(userHash);
-      if (u) {
-        const filters = await db.getMediaFilters(userHash);
-        const conn = await db.getUserConnectedGroup(userHash);
-        const deliveryDest = await db.getDeliveryDestination(userHash);
-        await tg.sendMessage(msg.chat.id, "\u2699\uFE0F <b>\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u062D\u0633\u0627\u0628 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0648 \u0641\u06CC\u0644\u062A\u0631 \u0631\u0633\u0627\u0646\u0647\u200C\u0647\u0627:</b>", {
-          reply_markup: settingsKeyboard(u, filters, !!(conn && conn.is_active === 1), deliveryDest, env.BOT_USERNAME),
-          message_thread_id: msg.message_thread_id
-        });
-      }
-      return;
-    }
-    if (cleanCmd === "/start" || cleanCmd === "/help") {
-      await showHelpMessage(msg.chat.id, tg, msg.message_thread_id);
-      return;
-    }
+  if (chatType !== "private") {
     return;
   }
   if (cleanCmd === "/cancel" || cleanCmd === "/stop" || cleanCmd === "/end" || cleanCmd === "/exit" || cleanCmd === "/close") {
+    const activePartner = await db.getActiveRandomPartner(userHash);
+    if (activePartner) {
+      await db.endRandomSession(userHash);
+      const partnerUser = await db.getUserByHash(activePartner);
+      if (partnerUser) {
+        try {
+          const pTgId = await decryptTgId(partnerUser.encrypted_tg_id, env.AES_KEY);
+          await tg.sendMessage(
+            pTgId,
+            "\u23F9 <b>\u0647\u0645\u200C\u0635\u062D\u0628\u062A \u0634\u0645\u0627 \u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC \u0631\u0627 \u067E\u0627\u06CC\u0627\u0646 \u062F\u0627\u062F.</b>",
+            { reply_markup: randomChatEndedKeyboard() }
+          );
+        } catch (e) {
+        }
+      }
+      await tg.sendMessage(
+        from.id,
+        "\u23F9 <b>\u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC \u067E\u0627\u06CC\u0627\u0646 \u06CC\u0627\u0641\u062A.</b>",
+        { reply_markup: randomChatEndedKeyboard() }
+      );
+      return;
+    }
     await db.setSetting(`state:${userHash}`, "");
     await db.setSetting(`last_target:${userHash}`, "");
     await tg.sendMessage(from.id, "\u274C \u0645\u06A9\u0627\u0644\u0645\u0647 \u06CC\u0627 \u0639\u0645\u0644\u06CC\u0627\u062A \u0644\u063A\u0648 \u0634\u062F \u0648 \u0628\u0647 \u0645\u0646\u0648\u06CC \u0627\u0635\u0644\u06CC \u0628\u0627\u0632\u06AF\u0634\u062A\u06CC\u062F.", {
@@ -2322,7 +2197,7 @@ async function handleMessage(msg, env, db, tg) {
     }
     await db.updateNickname(userHash, text);
     await db.setSetting(`state:${userHash}`, "");
-    await tg.sendMessage(from.id, `\u2705 \u0644\u0642\u0628 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647 <b>${text}</b> \u062A\u063A\u06CC\u06CC\u0631 \u06CC\u0627\u0641\u062A.`, {
+    await tg.sendMessage(from.id, `\u2705 \u0644\u0642\u0628 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0647 <b>${escapeHtml2(text)}</b> \u062A\u063A\u06CC\u06CC\u0631 \u06CC\u0627\u0641\u062A.`, {
       reply_markup: mainMenuBar()
     });
     try {
@@ -2336,13 +2211,13 @@ async function handleMessage(msg, env, db, tg) {
         });
       }
     } catch (topicErr) {
-      console.warn("Failed to update forum topics on nickname change:", topicErr);
+      console.warn("Failed to update private topics on nickname change:", topicErr);
     }
     return;
   }
   if (currentState && currentState.startsWith("alias:set:")) {
-    const targetToken = currentState.replace("alias:set:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetRef = currentState.replace("alias:set:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
     await db.setSetting(`state:${userHash}`, "");
     if (text === "/cancel" || text === "\u0627\u0646\u0635\u0631\u0627\u0641") {
       await tg.sendMessage(from.id, "\u274C \u0639\u0645\u0644\u06CC\u0627\u062A \u062B\u0628\u062A \u0646\u0627\u0645 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u0644\u063A\u0648 \u0634\u062F.", {
@@ -2487,32 +2362,53 @@ async function handleMessage(msg, env, db, tg) {
   }
   if (currentState === "admin:broadcast" && isAdmin) {
     await db.setSetting(`state:${userHash}`, "");
-    await tg.sendMessage(from.id, "\u23F3 \u062F\u0631 \u062D\u0627\u0644 \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0647\u0645\u06AF\u0627\u0646\u06CC \u0628\u0647 \u06A9\u0627\u0631\u0628\u0631\u0627\u0646...");
+    await tg.sendMessage(from.id, "\u23F3 \u062F\u0631 \u062D\u0627\u0644 \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0647\u0645\u06AF\u0627\u0646\u06CC \u0628\u0647 \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u0641\u0639\u0627\u0644...");
     const allEncryptedIds = await db.getAllUsersEncryptedIds();
     let sentCount = 0;
-    for (const encId of allEncryptedIds) {
-      try {
-        const destId = await decryptTgId(encId, env.AES_KEY);
-        await tg.copyMessage(destId, from.id, msg.message_id);
-        sentCount++;
-      } catch (e) {
+    let blockedCount = 0;
+    const batchSize = 25;
+    for (let i = 0; i < allEncryptedIds.length; i += batchSize) {
+      const batch = allEncryptedIds.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (encId) => {
+          try {
+            const destId = await decryptTgId(encId, env.AES_KEY);
+            await tg.copyMessage(destId, from.id, msg.message_id);
+            sentCount++;
+          } catch (e) {
+            if (isUserBlockedBotError(e)) {
+              blockedCount++;
+              const blockedHash = await hashUserId(await decryptTgId(encId, env.AES_KEY), env.SECRET_SALT).catch(() => "");
+              if (blockedHash)
+                await db.setUserBotBlocked(blockedHash, true).catch(() => {
+                });
+            }
+          }
+        })
+      );
+      if (i + batchSize < allEncryptedIds.length) {
+        await new Promise((r) => setTimeout(r, 250));
       }
     }
-    await tg.sendMessage(from.id, `\u{1F4E2} \u067E\u06CC\u0627\u0645 \u0647\u0645\u06AF\u0627\u0646\u06CC \u0628\u0647 <b>${sentCount}</b> \u06A9\u0627\u0631\u0628\u0631 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.`);
+    await tg.sendMessage(
+      from.id,
+      `\u{1F4E2} \u067E\u06CC\u0627\u0645 \u0647\u0645\u06AF\u0627\u0646\u06CC \u0628\u0647 <b>${sentCount}</b> \u06A9\u0627\u0631\u0628\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.` + (blockedCount > 0 ? `
+\u{1F6AB} (${blockedCount} \u06A9\u0627\u0631\u0628\u0631 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0628\u0648\u062F\u0646\u062F \u0648 \u0627\u0632 \u0644\u06CC\u0633\u062A \u0641\u0639\u0627\u0644 \u062E\u0627\u0631\u062C \u0634\u062F\u0646\u062F)` : "")
+    );
     return;
   }
   if (currentState && currentState.startsWith("report_desc:")) {
     const [, targetToken, reportedMidStr] = currentState.split(":");
     await db.setSetting(`state:${userHash}`, "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     const caseId = generateReportCaseId();
     await tg.sendMessage(from.id, `\u{1F6A8} \u06AF\u0632\u0627\u0631\u0634 \u0634\u0645\u0627 \u0628\u0627 \u0634\u0646\u0627\u0633\u0647 \u067E\u06CC\u06AF\u06CC\u0631\u06CC <code>${caseId}</code> \u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.`);
     const primaryAdminId = adminIds[0];
     if (primaryAdminId && targetUser) {
       const reportTxt = `\u{1F6A8} <b>\u06AF\u0632\u0627\u0631\u0634 \u062A\u062E\u0644\u0641 \u062C\u062F\u06CC\u062F (#${caseId})</b>
 
-\u0644\u0642\u0628 \u0641\u0631\u062F \u06AF\u0632\u0627\u0631\u0634\u200C\u0634\u062F\u0647: <b>${targetUser.nickname}</b>
-\u062A\u0648\u0636\u06CC\u062D\u0627\u062A \u0634\u0627\u06A9\u06CC: <i>${text}</i>
+\u0644\u0642\u0628 \u0641\u0631\u062F \u06AF\u0632\u0627\u0631\u0634\u200C\u0634\u062F\u0647: <b>${escapeHtml2(targetUser.nickname)}</b>
+\u062A\u0648\u0636\u06CC\u062D\u0627\u062A \u0634\u0627\u06A9\u06CC: <i>${escapeHtml2(text)}</i>
 \u0634\u0646\u0627\u0633\u0647 \u0647\u0634 \u0634\u0627\u06A9\u06CC: <code>${userHash.slice(0, 10)}...</code>
 
 \u067E\u06CC\u0627\u0645 \u0631\u06CC\u067E\u0648\u0631\u062A\u200C\u0634\u062F\u0647 \u062F\u0631 \u0627\u062F\u0627\u0645\u0647 \u0622\u0645\u062F\u0647 \u0627\u0633\u062A:`;
@@ -2531,8 +2427,8 @@ async function handleMessage(msg, env, db, tg) {
     return;
   }
   if (currentState && currentState.startsWith("note:")) {
-    const targetToken = currentState.replace("note:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetRef = currentState.replace("note:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
     await db.setSetting(`state:${userHash}`, "");
     if (text === "/cancel" || text === "\u0627\u0646\u0635\u0631\u0627\u0641") {
       await tg.sendMessage(from.id, "\u274C \u0639\u0645\u0644\u06CC\u0627\u062A \u062B\u0628\u062A \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0644\u063A\u0648 \u0634\u062F.", {
@@ -2548,7 +2444,7 @@ async function handleMessage(msg, env, db, tg) {
 
 \u{1F512} <i>(\u0627\u06CC\u0646 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u06A9\u0627\u0645\u0644\u0627\u064B \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0627\u0633\u062A \u0648 \u0628\u0647 \u0647\u06CC\u0686 \u0639\u0646\u0648\u0627\u0646 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`;
       await tg.sendMessage(from.id, confirmText, {
-        reply_markup: noteDetailsKeyboard(targetToken)
+        reply_markup: noteDetailsKeyboard(targetRef)
       });
     } else {
       await tg.sendMessage(from.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", { reply_markup: mainMenuBar() });
@@ -2649,6 +2545,10 @@ async function handleMessage(msg, env, db, tg) {
     if (lastTargetHash) {
       const targetUser = await db.getUserByHash(lastTargetHash);
       if (targetUser && targetUser.is_link_active === 1) {
+        if (targetUser.is_bot_blocked === 1) {
+          await tg.sendMessage(from.id, "\u274C <b>\u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0627\u0645\u06A9\u0627\u0646\u200C\u067E\u0630\u06CC\u0631 \u0646\u06CC\u0633\u062A:</b>\n\u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A.");
+          return;
+        }
         await db.setSetting(`state:${userHash}`, `target:${lastTargetHash}`);
         await tg.sendMessage(
           from.id,
@@ -2707,14 +2607,16 @@ async function handleMessage(msg, env, db, tg) {
       );
       return;
     }
-    const linkUrl = `https://t.me/${env.BOT_USERNAME}?start=u_${user.link_token}`;
+    const isCustom = await db.getSetting(`custom_link:${userHash}`) === "1";
+    const linkParam = isCustom ? user.link_token : `u_${user.link_token}`;
+    const linkUrl = `https://t.me/${env.BOT_USERNAME}?start=${linkParam}`;
     const txt = `\u{1F517} <b>\u0644\u06CC\u0646\u06A9 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u0634\u0645\u0627:</b>
 
 <code>${linkUrl}</code>
 
 \u0627\u06CC\u0646 \u0644\u06CC\u0646\u06A9 \u0631\u0627 \u062F\u0631 \u0628\u06CC\u0648 \u06CC\u0627 \u06A9\u0627\u0646\u0627\u0644 \u062E\u0648\u062F \u0642\u0631\u0627\u0631 \u062F\u0647\u06CC\u062F \u062A\u0627 \u0628\u0642\u06CC\u0647 \u0628\u062A\u0648\u0627\u0646\u0646\u062F \u0646\u0627\u0634\u0646\u0627\u0633 \u0628\u0647 \u0634\u0645\u0627 \u067E\u06CC\u0627\u0645 \u0628\u0641\u0631\u0633\u062A\u0646\u062F.`;
     await tg.sendMessage(from.id, txt, {
-      reply_markup: linkManagementKeyboard(user.link_token, user.is_link_active === 1, env.BOT_USERNAME)
+      reply_markup: linkManagementKeyboard(user.link_token, user.is_link_active === 1, env.BOT_USERNAME, isCustom)
     });
     return;
   }
@@ -2923,10 +2825,16 @@ async function handleMessage(msg, env, db, tg) {
     return;
   }
   if (text.startsWith("/")) {
-    const lastTargetHash = await db.getSetting(`last_target:${userHash}`);
+    let targetHashForCmd = await db.getSetting(`last_target:${userHash}`);
+    if (msg.message_thread_id) {
+      const topicMapping = await db.getTopicMapping(from.id, msg.message_thread_id);
+      if (topicMapping) {
+        targetHashForCmd = topicMapping.sender_hash;
+      }
+    }
     let activeTargetUser = null;
-    if (lastTargetHash) {
-      activeTargetUser = await db.getUserByHash(lastTargetHash);
+    if (targetHashForCmd) {
+      activeTargetUser = await db.getUserByHash(targetHashForCmd);
     }
     if (cleanCmd === "/connect" || cleanCmd === "/setgroup") {
       const conn = await db.getUserConnectedGroup(userHash);
@@ -3168,7 +3076,13 @@ async function handleMessage(msg, env, db, tg) {
   }
   let targetUserHash = null;
   let replyToMsgId;
-  if (msg.reply_to_message) {
+  if (msg.message_thread_id) {
+    const topicMapping = await db.getTopicMapping(from.id, msg.message_thread_id);
+    if (topicMapping) {
+      targetUserHash = topicMapping.sender_hash;
+    }
+  }
+  if (!targetUserHash && msg.reply_to_message) {
     const replyMid = msg.reply_to_message.message_id;
     const mappingDest = await db.getMappingByDest(userHash, replyMid);
     if (mappingDest) {
@@ -3256,6 +3170,13 @@ async function setupAnonymousChat(userId, user, targetToken, db, tg, env, isNewU
     await tg.sendMessage(userId, "\u26A0\uFE0F \u0627\u06CC\u0646 \u0644\u06CC\u0646\u06A9 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u062E\u0648\u062F \u0634\u0645\u0627\u0633\u062A!");
     return;
   }
+  if (targetUser.is_bot_blocked === 1) {
+    await tg.sendMessage(
+      userId,
+      "\u274C <b>\u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0627\u0645\u06A9\u0627\u0646\u200C\u067E\u0630\u06CC\u0631 \u0646\u06CC\u0633\u062A:</b>\n\u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u062F\u0631 \u062D\u0627\u0644 \u062D\u0627\u0636\u0631 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A."
+    );
+    return;
+  }
   if (botMode === "admin_only" && !isAdmin) {
     const primaryAdminId = adminIds[0];
     const adminHash = primaryAdminId ? await hashUserId(parseInt(primaryAdminId, 10), env.SECRET_SALT) : "";
@@ -3297,29 +3218,21 @@ async function setupAnonymousChat(userId, user, targetToken, db, tg, env, isNewU
   });
 }
 async function showContactsList(chatId, userHash, db, tg, messageThreadId) {
-  const contacts = await db.getContactsForUser(userHash);
+  const contacts = await db.getContactsWithNotes(userHash, 20);
   if (contacts.length === 0) {
     await tg.sendMessage(chatId, "\u{1F465} <b>\u0644\u06CC\u0633\u062A \u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627 \u062E\u0627\u0644\u06CC \u0627\u0633\u062A.</b>\n\u0647\u0646\u0648\u0632 \u0628\u0627 \u06A9\u0633\u06CC \u06AF\u0641\u062A\u06AF\u0648 \u0646\u06A9\u0631\u062F\u0647\u200C\u0627\u06CC\u062F.", {
       message_thread_id: messageThreadId,
       reply_markup: messageThreadId ? void 0 : {
-        inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u0646\u0648", callback_data: "menu:main" }]]
+        inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "menu:main" }]]
       }
     });
     return;
   }
-  const contactItems = [];
-  for (const cHash of contacts.slice(0, 20)) {
-    const cUser = await db.getUserByHash(cHash);
-    if (!cUser)
-      continue;
-    const note = await db.getNote(userHash, cHash);
-    let label = cUser.nickname;
-    if (note?.admin_alias) {
-      label = `${note.admin_alias} (${cUser.nickname})`;
-    }
-    contactItems.push({ label, token: cUser.link_token });
-  }
-  await tg.sendMessage(chatId, "\u{1F465} <b>\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627:</b>\n\u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A\u060C \u0634\u0631\u0648\u0639 \u0686\u062A\u060C \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC \u06CC\u0627 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A\u060C \u0631\u0648\u06CC \u0646\u0627\u0645 \u0645\u062E\u0627\u0637\u0628 \u0628\u0632\u0646\u06CC\u062F:", {
+  const contactItems = contacts.map((c) => ({
+    label: c.alias ? `${c.alias} (${c.user.nickname})` : c.user.nickname,
+    token: `u${c.user.id}`
+  }));
+  await tg.sendMessage(chatId, "\u{1F465} <b>\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627:</b>\n\u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A \u06CC\u0627 \u0634\u0631\u0648\u0639 \u0686\u062A\u060C \u0631\u0648\u06CC \u0646\u0627\u0645 \u0645\u062E\u0627\u0637\u0628 \u0628\u0632\u0646\u06CC\u062F:", {
     message_thread_id: messageThreadId,
     reply_markup: contactsListKeyboard(contactItems, !!messageThreadId)
   });
@@ -3412,6 +3325,10 @@ async function dispatchAnonymousMessage(senderTgId, senderUser, recipientHash, m
   }
   const activeRandom = await db.getActiveRandomPartner(senderUser.user_id_hash);
   const isRandomSession = activeRandom === recipientHash;
+  if (recipient.is_bot_blocked === 1) {
+    await notifySenderRecipientBlocked(senderTgId, senderUser.user_id_hash, recipientHash, isRandomSession, db, tg);
+    return;
+  }
   if (!isRandomSession) {
     const linkRevokedAt = Number(await db.getSetting(`link_revoked_at:${recipientHash}`, "0"));
     if (linkRevokedAt > 0) {
@@ -3493,25 +3410,26 @@ async function dispatchAnonymousMessage(senderTgId, senderUser, recipientHash, m
     );
     return;
   }
-  const noteRow = await db.getNote(recipientHash, senderUser.user_id_hash);
+  const [noteRow, headerSettings] = await Promise.all([
+    db.getNote(recipientHash, senderUser.user_id_hash),
+    db.getMessageHeaderSettings(recipientHash)
+  ]);
   let senderDisplayName = senderUser.nickname;
   if (noteRow?.admin_alias) {
     senderDisplayName = `${noteRow.admin_alias} [${senderUser.nickname}]`;
   }
-  const headerSettings = await db.getMessageHeaderSettings(recipientHash);
-  const noteBubble = noteRow?.note_text ? `\u{1F4CC} <b>\u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0634\u0645\u0627 \u062F\u0631\u0628\u0627\u0631\u0647 \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628:</b>
-<i>${escapeHtml2(noteRow.note_text)}</i>` : "";
   const msgHeader = isRandomSession ? "" : buildMessageHeader(senderUser.nickname, noteRow?.admin_alias, headerSettings);
-  const isBlockedSender = await db.isBlocked(recipientHash, senderUser.user_id_hash);
-  const actionsKeyboard = isRandomSession ? randomChatSessionKeyboard() : messageActionsKeyboard(senderUser.link_token, msg.message_id, {
-    isBlocked: isBlockedSender,
+  const senderRef = `u${senderUser.id}`;
+  const recipientRef = `u${recipient.id}`;
+  const protectContent = senderUser.protect_content === 1;
+  const actionsKeyboard = isRandomSession ? randomChatSessionKeyboard() : messageActionsKeyboard(senderRef, msg.message_id, {
+    isBlocked,
     hasNote: !!noteRow?.note_text,
     hasAlias: !!noteRow?.admin_alias,
     senderDisplayName
   });
   const isPeekMode = !isRandomSession && senderUser.delivery_mode === "peek";
-  const connectedGroup = await db.getUserConnectedGroup(recipientHash);
-  const deliveryDest = await db.getDeliveryDestination(recipientHash);
+  const usePrivateTopic = !isRandomSession && recipient.private_topics_enabled === 1;
   if (msg.media_group_id) {
     await db.addToMediaGroupBuffer(
       msg.media_group_id,
@@ -3551,99 +3469,64 @@ async function dispatchAnonymousMessage(senderTgId, senderUser, recipientHash, m
     }
     const messageIds = albumItems.map((it) => it.message_id);
     const lastMid = messageIds[messageIds.length - 1];
-    if (connectedGroup && connectedGroup.is_active === 1 && deliveryDest === "group") {
+    const recipientTgId = await decryptTgId(recipient.encrypted_tg_id, env.AES_KEY);
+    let privateTopicId = void 0;
+    if (usePrivateTopic) {
       try {
         const topicStyle = await db.getTopicTitleStyle(recipientHash);
         const customTpl = await db.getCustomTopicTemplate(recipientHash);
         const topicTitle = formatTopicTitle(senderUser.nickname, noteRow?.admin_alias, topicStyle, customTpl);
-        const topicId = await ensureForumTopic(db, tg, recipientHash, senderUser.user_id_hash, connectedGroup.group_id, topicTitle);
-        if (isPeekMode) {
-          for (const it of albumItems) {
-            await db.addPendingPeek(recipientHash, senderUser.user_id_hash, senderTgId, it.message_id, senderUser.link_token, it.reply_to_msg_id || replyToMsgId);
-          }
-          const unreadPeeks = await db.getPendingPeeksByToken(recipientHash, senderUser.link_token);
-          const count = unreadPeeks.length;
-          const peekPromptMsg = await tg.sendMessage(
-            connectedGroup.group_id,
-            `\u{1F4E9} <b>\u0622\u0644\u0628\u0648\u0645 \u062C\u062F\u06CC\u062F\u06CC \u0634\u0627\u0645\u0644 ${messageIds.length} \u0631\u0633\u0627\u0646\u0647 \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB \u062F\u0627\u0631\u06CC\u062F!</b>
-
-\u0628\u0631\u0627\u06CC \u0645\u0634\u0627\u0647\u062F\u0647 \u0622\u0644\u0628\u0648\u0645 \u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u0628\u0632\u0646\u06CC\u062F:`,
-            {
-              message_thread_id: topicId,
-              reply_markup: peekActionsKeyboard(senderUser.link_token, count)
-            }
-          );
-          for (const mid of messageIds) {
-            await db.saveMessageMapping(senderUser.user_id_hash, mid, recipientHash, peekPromptMsg.message_id);
-            await db.saveMessageMappingV2(senderTgId, mid, connectedGroup.group_id, peekPromptMsg.message_id, "peek");
-          }
-          await tg.sendMessage(senderTgId, "\u2705 \u0622\u0644\u0628\u0648\u0645 \u0634\u0645\u0627 \u0628\u0627 \u062D\u0627\u0644\u062A \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (\u0628\u0647 \u0645\u062D\u0636 \u0645\u0634\u0627\u0647\u062F\u0647 \u062A\u0648\u0633\u0637 \u0645\u062E\u0627\u0637\u0628\u060C \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646 \u062F\u0631\u06CC\u0627\u0641\u062A \u062E\u0648\u0627\u0647\u06CC\u062F \u06A9\u0631\u062F).", {
-            reply_markup: messageSentConfirmationKeyboard(lastMid, recipient.link_token, recipient.nickname),
-            reply_to_message_id: lastMid
-          });
-          await db.recordConversation(senderUser.user_id_hash, recipientHash);
-          return;
-        }
-        const copiedList = await tg.copyMessages(connectedGroup.group_id, senderTgId, messageIds, {
-          message_thread_id: topicId,
-          reply_to_message_id: replyToMsgId
-        });
-        for (let i = 0; i < messageIds.length; i++) {
-          const orig = messageIds[i];
-          const cop = copiedList[i]?.message_id;
-          if (cop) {
-            await db.saveMessageMapping(senderUser.user_id_hash, orig, recipientHash, cop);
-            await db.saveMessageMappingV2(senderTgId, orig, connectedGroup.group_id, cop, "forum");
-          }
-        }
-        const albumAnnouncement = msgHeader ? `${msgHeader}
-
-\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB</b>` : `\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB</b>`;
-        await tg.sendMessage(connectedGroup.group_id, albumAnnouncement, {
-          message_thread_id: topicId,
-          reply_markup: actionsKeyboard
-        }).catch(() => {
-        });
-        await tg.sendMessage(senderTgId, "\u2705 \u0622\u0644\u0628\u0648\u0645 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062F\u0631 \u062A\u0627\u067E\u06CC\u06A9 \u06AF\u0631\u0648\u0647 \u0645\u0642\u0635\u062F \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.", {
-          reply_markup: messageSentConfirmationKeyboard(lastMid, recipient.link_token, recipient.nickname),
-          reply_to_message_id: lastMid
-        });
-        await db.recordConversation(senderUser.user_id_hash, recipientHash);
-        return;
-      } catch (groupAlbumErr) {
-        console.warn("Group album delivery failed, fallback to PV:", groupAlbumErr);
+        privateTopicId = await ensureForumTopic(db, tg, recipientHash, senderUser.user_id_hash, recipientTgId, topicTitle);
+      } catch (topicErr) {
+        console.warn("Private topic creation failed for album, delivering to general PV:", topicErr);
       }
     }
-    const recipientTgId = await decryptTgId(recipient.encrypted_tg_id, env.AES_KEY);
     try {
       if (isPeekMode) {
         for (const it of albumItems) {
-          await db.addPendingPeek(recipientHash, senderUser.user_id_hash, senderTgId, it.message_id, senderUser.link_token, it.reply_to_msg_id || replyToMsgId);
+          await db.addPendingPeek(
+            recipientHash,
+            senderUser.user_id_hash,
+            senderTgId,
+            it.message_id,
+            senderRef,
+            it.reply_to_msg_id || replyToMsgId,
+            void 0,
+            it.message_id === msg.message_id ? msg.caption : void 0
+          );
         }
-        const unreadPeeks = await db.getPendingPeeksByToken(recipientHash, senderUser.link_token);
+        const unreadPeeks = await db.getPendingPeeksByToken(recipientHash, senderRef);
         const count = unreadPeeks.length;
         const peekPromptMsg = await tg.sendMessage(
           recipientTgId,
-          `\u{1F4E9} <b>\u0622\u0644\u0628\u0648\u0645 \u062C\u062F\u06CC\u062F\u06CC \u0634\u0627\u0645\u0644 ${messageIds.length} \u0631\u0633\u0627\u0646\u0647 \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB \u062F\u0627\u0631\u06CC\u062F!</b>
+          `\u{1F4E9} <b>\u0622\u0644\u0628\u0648\u0645 \u062C\u062F\u06CC\u062F\u06CC \u0634\u0627\u0645\u0644 ${messageIds.length} \u0631\u0633\u0627\u0646\u0647 \u0627\u0632 \u0637\u0631\u0641 \xAB${escapeHtml2(senderDisplayName)}\xBB \u062F\u0627\u0631\u06CC\u062F!</b>
 
 \u0628\u0631\u0627\u06CC \u0645\u0634\u0627\u0647\u062F\u0647 \u0622\u0644\u0628\u0648\u0645 \u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u0628\u0632\u0646\u06CC\u062F:`,
           {
-            reply_markup: peekActionsKeyboard(senderUser.link_token, count)
+            message_thread_id: privateTopicId,
+            reply_markup: peekActionsKeyboard(senderRef, count)
           }
         );
         for (const mid of messageIds) {
           await db.saveMessageMapping(senderUser.user_id_hash, mid, recipientHash, peekPromptMsg.message_id);
           await db.saveMessageMappingV2(senderTgId, mid, recipientTgId, peekPromptMsg.message_id, "peek");
         }
+        if (messageIds.length > 1) {
+          await db.setSetting(`album_items:${senderUser.user_id_hash}:${lastMid}`, messageIds.join(","));
+        }
         await tg.sendMessage(senderTgId, "\u2705 \u0622\u0644\u0628\u0648\u0645 \u0634\u0645\u0627 \u0628\u0627 \u062D\u0627\u0644\u062A \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (\u0628\u0647 \u0645\u062D\u0636 \u0645\u0634\u0627\u0647\u062F\u0647 \u062A\u0648\u0633\u0637 \u0645\u062E\u0627\u0637\u0628\u060C \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646 \u062F\u0631\u06CC\u0627\u0641\u062A \u062E\u0648\u0627\u0647\u06CC\u062F \u06A9\u0631\u062F).", {
-          reply_markup: messageSentConfirmationKeyboard(lastMid, recipient.link_token, recipient.nickname),
+          reply_markup: messageSentConfirmationKeyboard(lastMid, recipientRef, recipient.nickname),
           reply_to_message_id: lastMid
         });
-        await db.recordConversation(senderUser.user_id_hash, recipientHash);
+        if (!isRandomSession) {
+          await db.recordConversation(senderUser.user_id_hash, recipientHash);
+        }
         return;
       }
       const copiedList = await tg.copyMessages(recipientTgId, senderTgId, messageIds, {
-        reply_to_message_id: replyToMsgId
+        message_thread_id: privateTopicId,
+        reply_to_message_id: replyToMsgId,
+        protect_content: protectContent
       });
       for (let i = 0; i < messageIds.length; i++) {
         const orig = messageIds[i];
@@ -3653,21 +3536,29 @@ async function dispatchAnonymousMessage(senderTgId, senderUser, recipientHash, m
           await db.saveMessageMappingV2(senderTgId, orig, recipientTgId, cop, "direct");
         }
       }
+      if (messageIds.length > 1) {
+        await db.setSetting(`album_items:${senderUser.user_id_hash}:${lastMid}`, messageIds.join(","));
+      }
       const albumAnnouncement = msgHeader ? `${msgHeader}
 
-\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB</b>` : `\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB</b>`;
+\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${escapeHtml2(senderDisplayName)}\xBB</b>` : `\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${escapeHtml2(senderDisplayName)}\xBB</b>`;
       await tg.sendMessage(recipientTgId, albumAnnouncement, {
+        message_thread_id: privateTopicId,
         reply_markup: actionsKeyboard
       }).catch(() => {
       });
       await tg.sendMessage(senderTgId, "\u2705 \u0622\u0644\u0628\u0648\u0645 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.", {
-        reply_markup: messageSentConfirmationKeyboard(lastMid, recipient.link_token, recipient.nickname),
+        reply_markup: messageSentConfirmationKeyboard(lastMid, recipientRef, recipient.nickname),
         reply_to_message_id: lastMid
       });
-      await db.recordConversation(senderUser.user_id_hash, recipientHash);
+      if (!isRandomSession) {
+        await db.recordConversation(senderUser.user_id_hash, recipientHash);
+      }
       return;
     } catch (albumPvErr) {
       if (isUserBlockedBotError(albumPvErr)) {
+        await db.setUserBotBlocked(recipientHash, true).catch(() => {
+        });
         await notifySenderRecipientBlocked(senderTgId, senderUser.user_id_hash, recipientHash, isRandomSession, db, tg);
         return;
       }
@@ -3738,81 +3629,54 @@ async function dispatchAnonymousMessage(senderTgId, senderUser, recipientHash, m
       ];
     }
     const recipientTgId = await decryptTgId(recipient.encrypted_tg_id, env.AES_KEY);
-    let forumTopicId = void 0;
-    let sendToGroup = false;
-    if (connectedGroup && connectedGroup.is_active === 1 && deliveryDest === "group") {
+    let privateTopicId = void 0;
+    if (usePrivateTopic) {
       try {
         const topicStyle = await db.getTopicTitleStyle(recipientHash);
         const customTpl = await db.getCustomTopicTemplate(recipientHash);
         const topicTitle = formatTopicTitle(senderUser.nickname, noteRow?.admin_alias, topicStyle, customTpl);
-        forumTopicId = await ensureForumTopic(db, tg, recipientHash, senderUser.user_id_hash, connectedGroup.group_id, topicTitle);
-        sendToGroup = true;
-      } catch (groupErr) {
-        console.warn("Failed to ensure forum topic for burst batch, falling back to private chat:", groupErr);
-        sendToGroup = false;
-        const isFlood = /Too Many Requests/i.test(groupErr?.message || "");
-        try {
-          const lastWarnTime = Number(await db.getSetting(`flood_warn:${recipientHash}`, "0"));
-          const now = Date.now();
-          if (now - lastWarnTime > 6e4) {
-            await db.setSetting(`flood_warn:${recipientHash}`, String(now));
-            const warningText = isFlood ? `\u26A1\uFE0F <b>\u0647\u062F\u0627\u06CC\u062A \u0645\u0648\u0642\u062A \u067E\u06CC\u0627\u0645\u200C\u0647\u0627 \u0628\u0647 \u067E\u06CC\u200C\u0648\u06CC \u0628\u0647 \u062F\u0644\u06CC\u0644 \u062A\u0631\u0627\u0641\u06CC\u06A9 \u0628\u0627\u0644\u0627\u06CC \u06AF\u0631\u0648\u0647:</b>
-\u0627\u0631\u0633\u0627\u0644 \u0647\u0645\u0632\u0645\u0627\u0646 \u0648 \u0631\u06AF\u0628\u0627\u0631\u06CC \u067E\u06CC\u0627\u0645\u200C\u0647\u0627 \u0628\u0647 \u06AF\u0631\u0648\u0647\u060C \u0645\u0648\u0642\u062A\u0627\u064B \u0628\u0627 \u0633\u0642\u0641 \u0633\u0631\u0639\u062A \u062A\u0644\u06AF\u0631\u0627\u0645 (Flood Limit) \u0645\u0648\u0627\u062C\u0647 \u0634\u062F.
-\u0628\u0631\u0627\u06CC \u0627\u06CC\u0646\u06A9\u0647 \u0647\u06CC\u0686 \u067E\u06CC\u0627\u0645\u06CC \u062D\u0630\u0641 \u06CC\u0627 \u06AF\u0645 \u0646\u0634\u0648\u062F\u060C \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A\u06CC \u062A\u0627 \u062E\u0644\u0648\u062A \u0634\u062F\u0646 \u06AF\u0631\u0648\u0647 \u062F\u0631 \u067E\u06CC\u200C\u0648\u06CC \u0634\u0645\u0627 \u062A\u062D\u0648\u06CC\u0644 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.` : `\u26A0\uFE0F <b>\u0639\u062F\u0645 \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0628\u0647 \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631:</b>
-\u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F \u0627\u0645\u0627 \u0631\u0628\u0627\u062A \u0646\u062A\u0648\u0627\u0646\u0633\u062A \u062F\u0631 \u06AF\u0631\u0648\u0647 \u0634\u0645\u0627 \u062A\u0627\u067E\u06CC\u06A9 \u0628\u0633\u0627\u0632\u062F:
-<code>${groupErr?.message || groupErr}</code>
-
-\u{1F4A1} \u0644\u0637\u0641\u0627\u064B \u062F\u0633\u062A\u0631\u0633\u06CC \u0627\u062F\u0645\u06CC\u0646 \u0631\u0628\u0627\u062A (Manage Topics) \u06CC\u0627 \u0631\u0648\u0634\u0646 \u0628\u0648\u062F\u0646 Topics \u062F\u0631 \u06AF\u0631\u0648\u0647 \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u06A9\u0646\u06CC\u062F.
-\u067E\u06CC\u0627\u0645 \u062F\u0631 \u0627\u062F\u0627\u0645\u0647 \u0628\u0647 \u067E\u06CC\u200C\u0648\u06CC \u0634\u0645\u0627 \u062A\u062D\u0648\u06CC\u0644 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F:`;
-            await tg.sendMessage(recipientTgId, warningText).catch(() => {
-            });
-          }
-        } catch (err) {
-        }
+        privateTopicId = await ensureForumTopic(db, tg, recipientHash, senderUser.user_id_hash, recipientTgId, topicTitle);
+      } catch (topicErr) {
+        console.warn("Failed to ensure private topic, delivering to general PV:", topicErr);
       }
     }
     for (const item of burstItems) {
       const isCurrentMsg = item.message_id === msg.message_id;
-      const targetChatId = sendToGroup && connectedGroup ? connectedGroup.group_id : recipientTgId;
-      const threadId = sendToGroup ? forumTopicId : void 0;
+      const targetChatId = recipientTgId;
+      const threadId = privateTopicId;
       const itemReplyTo = item.reply_to_msg_id || void 0;
-      const isRandomSession2 = await db.getActiveRandomPartner(senderUser.user_id_hash) === recipientHash;
-      const actionsKeyboard2 = isRandomSession2 ? randomChatSessionKeyboard() : messageActionsKeyboard(senderUser.link_token, item.message_id, {
-        isBlocked: isBlockedSender,
-        hasNote: !!noteRow?.note_text,
-        hasAlias: !!noteRow?.admin_alias,
-        senderDisplayName
-      });
       if (isPeekMode) {
         await db.addPendingPeek(
           recipientHash,
           senderUser.user_id_hash,
           item.sender_tg_id,
           item.message_id,
-          senderUser.link_token,
+          senderRef,
           itemReplyTo,
           isCurrentMsg ? msg.text : void 0,
           isCurrentMsg ? msg.caption : void 0
         );
-        const unreadPeeks = await db.getPendingPeeksByToken(recipientHash, senderUser.link_token);
+        const unreadPeeks = await db.getPendingPeeksByToken(recipientHash, senderRef);
         const count = unreadPeeks.length;
         const countText = count > 1 ? ` (\u0634\u0627\u0645\u0644 ${count} \u067E\u06CC\u0627\u0645 \u062C\u062F\u06CC\u062F)` : "";
-        const peekPrompt = `\u{1F4E9} <b>\u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u062C\u062F\u06CC\u062F\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${senderDisplayName}\xBB \u062F\u0627\u0631\u06CC\u062F!${countText}</b>
+        const peekPrompt = `\u{1F4E9} <b>\u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u062C\u062F\u06CC\u062F\u06CC \u0627\u0632 \u0637\u0631\u0641 \xAB${escapeHtml2(senderDisplayName)}\xBB \u062F\u0627\u0631\u06CC\u062F!${countText}</b>
 
 \u0628\u0631\u0627\u06CC \u0645\u0634\u0627\u0647\u062F\u0647 \u067E\u06CC\u0627\u0645 \u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u0628\u0632\u0646\u06CC\u062F:`;
         let peekPromptMsg;
         try {
           peekPromptMsg = await tg.sendMessage(targetChatId, peekPrompt, {
             message_thread_id: threadId,
-            reply_markup: peekActionsKeyboard(senderUser.link_token, count)
+            reply_markup: peekActionsKeyboard(senderRef, count)
           });
         } catch (peekErr) {
           if (isUserBlockedBotError(peekErr)) {
+            await db.setUserBotBlocked(recipientHash, true).catch(() => {
+            });
             await notifySenderRecipientBlocked(
               item.sender_tg_id,
               senderUser.user_id_hash,
               recipientHash,
-              isRandomSession2,
+              isRandomSession,
               db,
               tg
             );
@@ -3826,40 +3690,39 @@ async function dispatchAnonymousMessage(senderTgId, senderUser, recipientHash, m
           item.message_id,
           targetChatId,
           peekPromptMsg.message_id,
-          sendToGroup ? "forum" : "peek"
+          "peek"
         );
         await tg.sendMessage(
           item.sender_tg_id,
           "\u2705 \u067E\u06CC\u0627\u0645 \u0634\u0645\u0627 \u0628\u0627 \u062D\u0627\u0644\u062A \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (\u0628\u0647 \u0645\u062D\u0636 \u0645\u0634\u0627\u0647\u062F\u0647 \u062A\u0648\u0633\u0637 \u0645\u062E\u0627\u0637\u0628\u060C \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646 \u062F\u0631\u06CC\u0627\u0641\u062A \u062E\u0648\u0627\u0647\u06CC\u062F \u06A9\u0631\u062F).",
           {
-            reply_markup: messageSentConfirmationKeyboard(item.message_id, recipient.link_token, recipient.nickname),
+            reply_markup: messageSentConfirmationKeyboard(item.message_id, recipientRef, recipient.nickname),
             reply_to_message_id: item.message_id
           }
         ).catch(() => {
         });
       } else {
         let copied;
-        let finalDestChatId = targetChatId;
-        let finalThreadId = threadId;
-        let finalContextType = sendToGroup ? "forum" : "direct";
         const doCopyOrSend = async (chatId, tId) => {
           if (isCurrentMsg && filters.allow_web_preview === 0 && hasLink && msg.text) {
             const formattedText = msgHeader ? `${msgHeader}
 
-${escapeHtml2(msg.text)}` : msg.text;
+${escapeHtml2(msg.text)}` : escapeHtml2(msg.text);
             return await tg.sendMessage(chatId, formattedText, {
               message_thread_id: tId,
-              reply_markup: actionsKeyboard2,
+              reply_markup: actionsKeyboard,
               reply_to_message_id: itemReplyTo,
-              disable_web_page_preview: true
+              disable_web_page_preview: true,
+              protect_content: protectContent
             });
           } else if (isCurrentMsg && msgHeader && msg.text && !msg.forward_from && !msg.forward_from_chat) {
             return await tg.sendMessage(chatId, `${msgHeader}
 
 ${escapeHtml2(msg.text)}`, {
               message_thread_id: tId,
-              reply_markup: actionsKeyboard2,
-              reply_to_message_id: itemReplyTo
+              reply_markup: actionsKeyboard,
+              reply_to_message_id: itemReplyTo,
+              protect_content: protectContent
             });
           } else {
             const customCaption = isCurrentMsg && msgHeader ? msg.caption ? `${msgHeader}
@@ -3868,9 +3731,10 @@ ${escapeHtml2(msg.caption)}` : msgHeader : void 0;
             try {
               return await tg.copyMessage(chatId, item.sender_tg_id, item.message_id, {
                 message_thread_id: tId,
-                reply_markup: actionsKeyboard2,
+                reply_markup: actionsKeyboard,
                 reply_to_message_id: itemReplyTo,
-                caption: customCaption
+                caption: customCaption,
+                protect_content: protectContent
               });
             } catch (copyErr) {
               if (/message to copy not found/i.test(copyErr?.message || "")) {
@@ -3878,8 +3742,9 @@ ${escapeHtml2(msg.caption)}` : msgHeader : void 0;
               }
               return await tg.copyMessage(chatId, item.sender_tg_id, item.message_id, {
                 message_thread_id: tId,
-                reply_markup: actionsKeyboard2,
-                caption: customCaption
+                reply_markup: actionsKeyboard,
+                caption: customCaption,
+                protect_content: protectContent
               });
             }
           }
@@ -3891,78 +3756,40 @@ ${escapeHtml2(msg.caption)}` : msgHeader : void 0;
             console.warn("Sender deleted message before copy:", item.message_id);
             continue;
           }
-          if (sendToGroup) {
-            console.warn("Group delivery failed, falling back to recipient PV:", sendErr);
-            finalDestChatId = recipientTgId;
-            finalThreadId = void 0;
-            finalContextType = "direct";
-            const isFlood = /Too Many Requests/i.test(sendErr?.message || "");
-            try {
-              const lastWarnTime = Number(await db.getSetting(`flood_warn:${recipientHash}`, "0"));
-              const now = Date.now();
-              if (now - lastWarnTime > 6e4) {
-                await db.setSetting(`flood_warn:${recipientHash}`, String(now));
-                const warningText = isFlood ? `\u26A1\uFE0F <b>\u0647\u062F\u0627\u06CC\u062A \u0645\u0648\u0642\u062A \u067E\u06CC\u0627\u0645\u200C\u0647\u0627 \u0628\u0647 \u067E\u06CC\u200C\u0648\u06CC \u0628\u0647 \u062F\u0644\u06CC\u0644 \u062A\u0631\u0627\u0641\u06CC\u06A9 \u0628\u0627\u0644\u0627\u06CC \u06AF\u0631\u0648\u0647:</b>
-\u0627\u0631\u0633\u0627\u0644 \u0647\u0645\u0632\u0645\u0627\u0646 \u0648 \u0631\u06AF\u0628\u0627\u0631\u06CC \u067E\u06CC\u0627\u0645\u200C\u0647\u0627 \u0628\u0647 \u06AF\u0631\u0648\u0647\u060C \u0645\u0648\u0642\u062A\u0627\u064B \u0628\u0627 \u0633\u0642\u0641 \u0633\u0631\u0639\u062A \u062A\u0644\u06AF\u0631\u0627\u0645 (Flood Limit) \u0645\u0648\u0627\u062C\u0647 \u0634\u062F.
-\u0628\u0631\u0627\u06CC \u0627\u06CC\u0646\u06A9\u0647 \u0647\u06CC\u0686 \u067E\u06CC\u0627\u0645\u06CC \u062D\u0630\u0641 \u06CC\u0627 \u06AF\u0645 \u0646\u0634\u0648\u062F\u060C \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A\u06CC \u062A\u0627 \u062E\u0644\u0648\u062A \u0634\u062F\u0646 \u06AF\u0631\u0648\u0647 \u062F\u0631 \u067E\u06CC\u200C\u0648\u06CC \u0634\u0645\u0627 \u062A\u062D\u0648\u06CC\u0644 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.` : `\u26A0\uFE0F <b>\u0639\u062F\u0645 \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0628\u0647 \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631:</b>
-\u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A \u0634\u062F \u0627\u0645\u0627 \u0631\u0628\u0627\u062A \u0646\u062A\u0648\u0627\u0646\u0633\u062A \u062F\u0631 \u06AF\u0631\u0648\u0647 \u0634\u0645\u0627 \u062A\u0627\u067E\u06CC\u06A9 \u0628\u0633\u0627\u0632\u062F:
-<code>${sendErr?.message || sendErr}</code>
-
-\u{1F4A1} \u0644\u0637\u0641\u0627\u064B \u062F\u0633\u062A\u0631\u0633\u06CC \u0627\u062F\u0645\u06CC\u0646 \u0631\u0628\u0627\u062A (Manage Topics) \u06CC\u0627 \u0631\u0648\u0634\u0646 \u0628\u0648\u062F\u0646 Topics \u062F\u0631 \u06AF\u0631\u0648\u0647 \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u06A9\u0646\u06CC\u062F.
-\u067E\u06CC\u0627\u0645 \u062F\u0631 \u0627\u062F\u0627\u0645\u0647 \u0628\u0647 \u067E\u06CC\u200C\u0648\u06CC \u0634\u0645\u0627 \u062A\u062D\u0648\u06CC\u0644 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F:`;
-                await tg.sendMessage(recipientTgId, warningText).catch(() => {
-                });
-              }
-            } catch (err) {
-            }
-            try {
-              copied = await doCopyOrSend(recipientTgId, void 0);
-            } catch (pvErr) {
-              if (isUserBlockedBotError(pvErr)) {
-                await notifySenderRecipientBlocked(
-                  item.sender_tg_id,
-                  senderUser.user_id_hash,
-                  recipientHash,
-                  isRandomSession2,
-                  db,
-                  tg
-                );
-                return;
-              }
-              throw pvErr;
-            }
-          } else {
-            if (isUserBlockedBotError(sendErr)) {
-              await notifySenderRecipientBlocked(
-                item.sender_tg_id,
-                senderUser.user_id_hash,
-                recipientHash,
-                isRandomSession2,
-                db,
-                tg
-              );
-              return;
-            }
-            throw sendErr;
+          if (isUserBlockedBotError(sendErr)) {
+            await db.setUserBotBlocked(recipientHash, true).catch(() => {
+            });
+            await notifySenderRecipientBlocked(
+              item.sender_tg_id,
+              senderUser.user_id_hash,
+              recipientHash,
+              isRandomSession,
+              db,
+              tg
+            );
+            return;
           }
+          throw sendErr;
         }
         await db.saveMessageMapping(senderUser.user_id_hash, item.message_id, recipientHash, copied.message_id);
         await db.saveMessageMappingV2(
           item.sender_tg_id,
           item.message_id,
-          finalDestChatId,
+          targetChatId,
           copied.message_id,
-          finalContextType
+          "direct"
         );
-        const confirmText = finalContextType === "forum" ? "\u2705 \u067E\u06CC\u0627\u0645 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062F\u0631 \u062A\u0627\u067E\u06CC\u06A9 \u06AF\u0631\u0648\u0647 \u0645\u0642\u0635\u062F \u0627\u0631\u0633\u0627\u0644 \u0634\u062F." : "\u2705 \u067E\u06CC\u0627\u0645 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.";
-        const confirmKeyboard = isRandomSession2 ? randomChatSessionKeyboard() : messageSentConfirmationKeyboard(item.message_id, recipient.link_token, recipient.nickname);
+        const confirmText = "\u2705 \u067E\u06CC\u0627\u0645 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.";
+        const confirmKeyboard = isRandomSession ? randomChatSessionKeyboard() : messageSentConfirmationKeyboard(item.message_id, recipientRef, recipient.nickname);
         await tg.sendMessage(item.sender_tg_id, confirmText, {
           reply_markup: confirmKeyboard,
           reply_to_message_id: item.message_id
         }).catch(() => {
         });
       }
-      await db.recordConversation(senderUser.user_id_hash, recipientHash);
+      if (!isRandomSession) {
+        await db.recordConversation(senderUser.user_id_hash, recipientHash);
+      }
     }
   } finally {
     if (burstLockAcquired) {
@@ -4032,6 +3859,10 @@ async function handleCallbackQuery(cb, env, db, tg) {
     if (lastTargetHash) {
       const targetUser = await db.getUserByHash(lastTargetHash);
       if (targetUser && targetUser.is_link_active === 1) {
+        if (targetUser.is_bot_blocked === 1) {
+          await tg.sendMessage(from.id, "\u274C <b>\u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0627\u0645\u06A9\u0627\u0646\u200C\u067E\u0630\u06CC\u0631 \u0646\u06CC\u0633\u062A:</b>\n\u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A.");
+          return;
+        }
         await db.setSetting(`state:${userHash}`, `target:${lastTargetHash}`);
         await tg.sendMessage(
           from.id,
@@ -4070,8 +3901,8 @@ async function handleCallbackQuery(cb, env, db, tg) {
     return;
   }
   if (data.startsWith("chat:end:")) {
-    const targetToken = data.replace("chat:end:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetRef = data.replace("chat:end:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
     await db.setSetting(`state:${userHash}`, "");
     await db.setSetting(`last_target:${userHash}`, "");
     const name = targetUser ? targetUser.nickname : "\u0645\u062E\u0627\u0637\u0628";
@@ -4094,7 +3925,7 @@ async function handleCallbackQuery(cb, env, db, tg) {
 
 \u0647\u0631 \u06A9\u0633 \u0631\u0648\u06CC \u0627\u06CC\u0646 \u0644\u06CC\u0646\u06A9 \u06A9\u0644\u06CC\u06A9 \u06A9\u0646\u062F\u060C \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0628\u062F\u0648\u0646 \u0627\u06CC\u0646\u06A9\u0647 \u0647\u0648\u06CC\u062A\u0634 \u0641\u0627\u0634 \u0634\u0648\u062F \u0628\u0647 \u0634\u0645\u0627 \u067E\u06CC\u0627\u0645 \u0628\u0641\u0631\u0633\u062A\u062F.`;
     await tg.editMessageText(from.id, msgId, txt, {
-      reply_markup: linkManagementKeyboard(user.link_token, user.is_link_active === 1, env.BOT_USERNAME)
+      reply_markup: linkManagementKeyboard(user.link_token, user.is_link_active === 1, env.BOT_USERNAME, isCustom)
     });
     return;
   }
@@ -4189,7 +4020,7 @@ async function handleCallbackQuery(cb, env, db, tg) {
 
 \u26A0\uFE0F \u0686\u062A\u200C\u0647\u0627\u06CC \u0628\u0627\u0632 \u0642\u0628\u0644\u06CC \u0628\u0633\u062A\u0647 \u0634\u062F\u0646\u062F \u0648 \u062F\u06CC\u06AF\u0631\u0627\u0646 \u0641\u0642\u0637 \u0628\u0627 \u0644\u06CC\u0646\u06A9 \u062C\u062F\u06CC\u062F \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u0646\u062F \u0628\u0647 \u0634\u0645\u0627 \u067E\u06CC\u0627\u0645 \u0628\u0641\u0631\u0633\u062A\u0646\u062F.`;
     await tg.editMessageText(from.id, msgId, txt, {
-      reply_markup: linkManagementKeyboard(slug, true, env.BOT_USERNAME)
+      reply_markup: linkManagementKeyboard(slug, true, env.BOT_USERNAME, true)
     });
     return;
   }
@@ -4215,7 +4046,7 @@ async function handleCallbackQuery(cb, env, db, tg) {
 
 \u0686\u062A\u200C\u0647\u0627\u06CC \u0642\u0628\u0644\u06CC \u0634\u0645\u0627 \u0628\u0627 \u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0641\u0639\u0644\u06CC \u0647\u0645\u0686\u0646\u0627\u0646 \u0628\u0631\u0642\u0631\u0627\u0631 \u0627\u0633\u062A\u060C \u0627\u0645\u0627 \u0627\u0641\u0631\u0627\u062F \u062C\u062F\u06CC\u062F \u0641\u0642\u0637 \u0628\u0627 \u0644\u06CC\u0646\u06A9 \u062C\u062F\u06CC\u062F \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u0646\u062F \u0628\u0647 \u0634\u0645\u0627 \u067E\u06CC\u0627\u0645 \u0628\u0641\u0631\u0633\u062A\u0646\u062F.`;
     await tg.editMessageText(from.id, msgId, txt, {
-      reply_markup: linkManagementKeyboard(slug, true, env.BOT_USERNAME)
+      reply_markup: linkManagementKeyboard(slug, true, env.BOT_USERNAME, true)
     });
     return;
   }
@@ -4233,7 +4064,7 @@ async function handleCallbackQuery(cb, env, db, tg) {
 
 <code>${linkUrl}</code>`;
     await tg.editMessageText(from.id, msgId, txt, {
-      reply_markup: linkManagementKeyboard(user.link_token, nextState, env.BOT_USERNAME)
+      reply_markup: linkManagementKeyboard(user.link_token, nextState, env.BOT_USERNAME, isCustom)
     });
     return;
   }
@@ -4301,6 +4132,45 @@ async function handleCallbackQuery(cb, env, db, tg) {
     const isUserRandom = await db.isUserRandomChatEnabled(userHash);
     await tg.editMessageText(from.id, msgId, "\u2699\uFE0F <b>\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u062D\u0633\u0627\u0628 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0648 \u0641\u06CC\u0644\u062A\u0631 \u0631\u0633\u0627\u0646\u0647\u200C\u0647\u0627:</b>", {
       reply_markup: settingsKeyboard(user, filters, !!(connectedGroup && connectedGroup.is_active === 1), nextDest, env.BOT_USERNAME, burstDelay, isUserRandom, isGlobalRandom)
+    });
+    return;
+  }
+  if (data === "set:protect_content") {
+    const next = user.protect_content !== 1;
+    await db.setProtectContent(userHash, next);
+    await tg.answerCallbackQuery(
+      cb.id,
+      next ? "\u{1F6E1} \u0627\u0631\u0633\u0627\u0644 \u0636\u062F \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u0641\u0639\u0627\u0644 \u0634\u062F." : "\u{1F6E1} \u0627\u0631\u0633\u0627\u0644 \u0636\u062F \u0641\u0648\u0631\u0648\u0627\u0631\u062F \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0634\u062F."
+    );
+    const updatedUser = await db.getUserByHash(userHash);
+    const [filters, burstDelay, isGlobalRandom, isUserRandom] = await Promise.all([
+      db.getMediaFilters(userHash),
+      db.getBurstDelaySetting(userHash),
+      db.isGlobalRandomChatEnabled(),
+      db.isUserRandomChatEnabled(userHash)
+    ]);
+    await tg.editMessageText(from.id, msgId, "\u2699\uFE0F <b>\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u062D\u0633\u0627\u0628 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0648 \u0641\u06CC\u0644\u062A\u0631 \u0631\u0633\u0627\u0646\u0647\u200C\u0647\u0627:</b>", {
+      reply_markup: settingsKeyboard(updatedUser, filters, false, "pv", env.BOT_USERNAME, burstDelay, isUserRandom, isGlobalRandom)
+    });
+    return;
+  }
+  if (data === "set:private_topics") {
+    const next = user.private_topics_enabled !== 1;
+    await db.setPrivateTopicsEnabled(userHash, next);
+    await tg.answerCallbackQuery(
+      cb.id,
+      next ? "\u{1F5C2} \u062A\u0627\u067E\u06CC\u06A9\u200C\u0628\u0646\u062F\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u062F\u0631 \u067E\u06CC\u200C\u0648\u06CC \u0641\u0639\u0627\u0644 \u0634\u062F. \u0627\u0632 \u0627\u06CC\u0646 \u067E\u0633 \u0628\u0631\u0627\u06CC \u0647\u0631 \u0641\u0631\u062F \u06CC\u06A9 \u062A\u0627\u067E\u06CC\u06A9 \u062C\u062F\u0627 \u0633\u0627\u062E\u062A\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F." : "\u{1F5C2} \u062A\u0627\u067E\u06CC\u06A9\u200C\u0628\u0646\u062F\u06CC \u062E\u0648\u062F\u06A9\u0627\u0631 \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u0634\u062F.",
+      true
+    );
+    const updatedUser = await db.getUserByHash(userHash);
+    const [filters, burstDelay, isGlobalRandom, isUserRandom] = await Promise.all([
+      db.getMediaFilters(userHash),
+      db.getBurstDelaySetting(userHash),
+      db.isGlobalRandomChatEnabled(),
+      db.isUserRandomChatEnabled(userHash)
+    ]);
+    await tg.editMessageText(from.id, msgId, "\u2699\uFE0F <b>\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u062D\u0633\u0627\u0628 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0648 \u0641\u06CC\u0644\u062A\u0631 \u0631\u0633\u0627\u0646\u0647\u200C\u0647\u0627:</b>", {
+      reply_markup: settingsKeyboard(updatedUser, filters, false, "pv", env.BOT_USERNAME, burstDelay, isUserRandom, isGlobalRandom)
     });
     return;
   }
@@ -4758,22 +4628,19 @@ async function handleCallbackQuery(cb, env, db, tg) {
       reply_markup: topicStyleSettingsKeyboard(newStyle)
     });
     try {
-      const connGroup = await db.getUserConnectedGroup(userHash);
-      if (connGroup && connGroup.group_id) {
-        const topics = await db.getForumTopicsByRecipient(userHash, connGroup.group_id);
-        const customTpl = await db.getCustomTopicTemplate(userHash);
-        for (const t of topics) {
-          const sUser = await db.getUserByHash(t.sender_hash);
-          if (!sUser)
-            continue;
-          const note = await db.getNote(userHash, t.sender_hash);
-          const updatedTitle = formatTopicTitle(sUser.nickname, note?.admin_alias, newStyle, customTpl);
-          await tg.editForumTopic(connGroup.group_id, t.topic_id, updatedTitle).catch(() => {
-          });
-        }
+      const topics = await db.getForumTopicsByRecipient(userHash, from.id);
+      const customTpl = await db.getCustomTopicTemplate(userHash);
+      for (const t of topics) {
+        const sUser = await db.getUserByHash(t.sender_hash);
+        if (!sUser)
+          continue;
+        const note = await db.getNote(userHash, t.sender_hash);
+        const updatedTitle = formatTopicTitle(sUser.nickname, note?.admin_alias, newStyle, customTpl);
+        await tg.editForumTopic(from.id, t.topic_id, updatedTitle).catch(() => {
+        });
       }
     } catch (e) {
-      console.warn("Failed to update forum topics on style change:", e);
+      console.warn("Failed to update private topics on style change:", e);
     }
     return;
   }
@@ -4799,12 +4666,13 @@ async function handleCallbackQuery(cb, env, db, tg) {
       senderDisplayName = noteRow?.admin_alias ? `${noteRow.admin_alias} [${sUser.nickname}]` : sUser.nickname;
     }
     const msgHeader = buildMessageHeader(sUser?.nickname || "", noteRow?.admin_alias, headerSettings);
-    const actionsKeyboard = messageActionsKeyboard(nextMsg.sender_token, nextMsg.message_id, {
+    const actionsKeyboard = messageActionsKeyboard(sUser ? `u${sUser.id}` : nextMsg.sender_token, nextMsg.message_id, {
       isBlocked: isBlockedSender,
       hasNote: !!noteRow?.note_text,
       hasAlias: !!noteRow?.admin_alias,
       senderDisplayName
     });
+    const protectContent = sUser?.protect_content === 1;
     let copied;
     const filters = await db.getMediaFilters(userHash);
     const hasLink = /(https?:\/\/|t\.me\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b)/i.test(nextMsg.text_content || "");
@@ -4813,12 +4681,13 @@ async function handleCallbackQuery(cb, env, db, tg) {
         if (filters.allow_web_preview === 0 && hasLink) {
           const formattedText = msgHeader ? `${msgHeader}
 
-${escapeHtml3(nextMsg.text_content)}` : nextMsg.text_content;
+${escapeHtml3(nextMsg.text_content)}` : escapeHtml3(nextMsg.text_content);
           copied = await tg.sendMessage(targetChatId, formattedText, {
             message_thread_id: threadId,
             reply_markup: actionsKeyboard,
             reply_to_message_id: nextMsg.reply_to_msg_id || void 0,
-            disable_web_page_preview: true
+            disable_web_page_preview: true,
+            protect_content: protectContent
           });
         } else if (msgHeader) {
           copied = await tg.sendMessage(targetChatId, `${msgHeader}
@@ -4826,19 +4695,22 @@ ${escapeHtml3(nextMsg.text_content)}` : nextMsg.text_content;
 ${escapeHtml3(nextMsg.text_content)}`, {
             message_thread_id: threadId,
             reply_markup: actionsKeyboard,
-            reply_to_message_id: nextMsg.reply_to_msg_id || void 0
+            reply_to_message_id: nextMsg.reply_to_msg_id || void 0,
+            protect_content: protectContent
           });
         } else {
           try {
             copied = await tg.copyMessage(targetChatId, nextMsg.sender_tg_id, nextMsg.message_id, {
               message_thread_id: threadId,
               reply_markup: actionsKeyboard,
-              reply_to_message_id: nextMsg.reply_to_msg_id || void 0
+              reply_to_message_id: nextMsg.reply_to_msg_id || void 0,
+              protect_content: protectContent
             });
           } catch {
             copied = await tg.copyMessage(targetChatId, nextMsg.sender_tg_id, nextMsg.message_id, {
               message_thread_id: threadId,
-              reply_markup: actionsKeyboard
+              reply_markup: actionsKeyboard,
+              protect_content: protectContent
             });
           }
         }
@@ -4851,13 +4723,15 @@ ${escapeHtml3(nextMsg.caption_content)}` : msgHeader : nextMsg.caption_content |
             message_thread_id: threadId,
             reply_markup: actionsKeyboard,
             reply_to_message_id: nextMsg.reply_to_msg_id || void 0,
-            caption: customCaption
+            caption: customCaption,
+            protect_content: protectContent
           });
         } catch {
           copied = await tg.copyMessage(targetChatId, nextMsg.sender_tg_id, nextMsg.message_id, {
             message_thread_id: threadId,
             reply_markup: actionsKeyboard,
-            caption: customCaption
+            caption: customCaption,
+            protect_content: protectContent
           });
         }
       }
@@ -4919,7 +4793,7 @@ ${escapeHtml3(nextMsg.caption_content)}` : msgHeader : nextMsg.caption_content |
         senderDisplayName = noteRow?.admin_alias ? `${noteRow.admin_alias} [${sUser.nickname}]` : sUser.nickname;
       }
       const msgHeader = buildMessageHeader(sUser?.nickname || "", noteRow?.admin_alias, headerSettings);
-      const actionsKeyboard = messageActionsKeyboard(p.sender_token, p.message_id, {
+      const actionsKeyboard = messageActionsKeyboard(sUser ? `u${sUser.id}` : p.sender_token, p.message_id, {
         isBlocked: isBlockedSender,
         hasNote: !!noteRow?.note_text,
         hasAlias: !!noteRow?.admin_alias,
@@ -4928,17 +4802,19 @@ ${escapeHtml3(nextMsg.caption_content)}` : msgHeader : nextMsg.caption_content |
       let copied;
       const filters = await db.getMediaFilters(userHash);
       const hasLink = /(https?:\/\/|t\.me\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b)/i.test(p.text_content || "");
+      const protectContent = sUser?.protect_content === 1;
       try {
         if (p.text_content) {
           if (filters.allow_web_preview === 0 && hasLink) {
             const formattedText = msgHeader ? `${msgHeader}
 
-${escapeHtml3(p.text_content)}` : p.text_content;
+${escapeHtml3(p.text_content)}` : escapeHtml3(p.text_content);
             copied = await tg.sendMessage(targetChatId, formattedText, {
               message_thread_id: threadId,
               reply_markup: actionsKeyboard,
               reply_to_message_id: p.reply_to_msg_id || void 0,
-              disable_web_page_preview: true
+              disable_web_page_preview: true,
+              protect_content: protectContent
             });
           } else if (msgHeader) {
             copied = await tg.sendMessage(targetChatId, `${msgHeader}
@@ -4946,19 +4822,22 @@ ${escapeHtml3(p.text_content)}` : p.text_content;
 ${escapeHtml3(p.text_content)}`, {
               message_thread_id: threadId,
               reply_markup: actionsKeyboard,
-              reply_to_message_id: p.reply_to_msg_id || void 0
+              reply_to_message_id: p.reply_to_msg_id || void 0,
+              protect_content: protectContent
             });
           } else {
             try {
               copied = await tg.copyMessage(targetChatId, p.sender_tg_id, p.message_id, {
                 message_thread_id: threadId,
                 reply_markup: actionsKeyboard,
-                reply_to_message_id: p.reply_to_msg_id || void 0
+                reply_to_message_id: p.reply_to_msg_id || void 0,
+                protect_content: protectContent
               });
             } catch {
               copied = await tg.copyMessage(targetChatId, p.sender_tg_id, p.message_id, {
                 message_thread_id: threadId,
-                reply_markup: actionsKeyboard
+                reply_markup: actionsKeyboard,
+                protect_content: protectContent
               });
             }
           }
@@ -4971,13 +4850,15 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
               message_thread_id: threadId,
               reply_markup: actionsKeyboard,
               reply_to_message_id: p.reply_to_msg_id || void 0,
-              caption: customCaption
+              caption: customCaption,
+              protect_content: protectContent
             });
           } catch {
             copied = await tg.copyMessage(targetChatId, p.sender_tg_id, p.message_id, {
               message_thread_id: threadId,
               reply_markup: actionsKeyboard,
-              caption: customCaption
+              caption: customCaption,
+              protect_content: protectContent
             });
           }
         }
@@ -5003,10 +4884,14 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     return;
   }
   if (data.startsWith("reply:")) {
-    const [, targetToken, replyMidStr] = data.split(":");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const [, targetRef, replyMidStr] = data.split(":");
+    const targetUser = await db.resolveTargetUser(targetRef);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F \u06CC\u0627 \u062A\u063A\u06CC\u06CC\u0631 \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A.", true);
+      return;
+    }
+    if (targetUser.is_bot_blocked === 1) {
+      await tg.answerCallbackQuery(cb.id, "\u274C \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A.", true);
       return;
     }
     await db.setSetting(`state:${userHash}`, `target:${targetUser.user_id_hash}`);
@@ -5014,7 +4899,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     await tg.answerCallbackQuery(cb.id);
     await tg.sendMessage(
       from.id,
-      `\u270D\uFE0F \u0627\u06A9\u0646\u0648\u0646 \u062F\u0631 \u062D\u0627\u0644 \u06AF\u0641\u062A\u06AF\u0648 \u0628\u0627 <b>${targetUser.nickname}</b> \u0647\u0633\u062A\u06CC\u062F. \u0647\u0631 \u067E\u06CC\u0627\u0645\u06CC \u0628\u0641\u0631\u0633\u062A\u06CC\u062F \u0646\u0627\u0634\u0646\u0627\u0633 \u0627\u0631\u0633\u0627\u0644 \u0645\u06CC\u200C\u0634\u0648\u062F:`,
+      `\u270D\uFE0F \u062F\u0631 \u062D\u0627\u0644 \u06AF\u0641\u062A\u06AF\u0648 \u0628\u0627 <b>${escapeHtml3(targetUser.nickname)}</b> \u0647\u0633\u062A\u06CC\u062F. \u067E\u06CC\u0627\u0645 \u062E\u0648\u062F \u0631\u0627 \u0628\u0646\u0648\u06CC\u0633\u06CC\u062F:`,
       {
         reply_markup: cancelChatKeyboard(targetUser.nickname),
         reply_to_message_id: parseInt(replyMidStr, 10)
@@ -5024,7 +4909,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data.startsWith("contact_add:")) {
     const targetToken = data.replace("contact_add:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5034,34 +4919,32 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     return;
   }
   if (data.startsWith("block:")) {
-    const targetToken = data.replace("block:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetRef = data.replace("block:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
     if (!targetUser)
       return;
     await db.addBlock(userHash, targetUser.user_id_hash);
-    await tg.answerCallbackQuery(cb.id, "\u{1F512} \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0645\u0633\u062F\u0648\u062F \u0634\u062F.", true);
-    const newKb = messageActionsKeyboard(targetToken, msgId, { isBlocked: true });
-    await tg.editMessageText(from.id, msgId, cb.message?.text || "\u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633", {
-      reply_markup: newKb
+    await tg.answerCallbackQuery(cb.id, "\u{1F6AB} \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0645\u0633\u062F\u0648\u062F \u0634\u062F.", true);
+    const newKb = messageActionsKeyboard(targetRef, msgId, { isBlocked: true });
+    await tg.editMessageReplyMarkup(cb.message?.chat?.id || from.id, msgId, newKb).catch(() => {
     });
     return;
   }
   if (data.startsWith("unblock:")) {
-    const targetToken = data.replace("unblock:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetRef = data.replace("unblock:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
     if (!targetUser)
       return;
     await db.removeBlock(userHash, targetUser.user_id_hash);
     await tg.answerCallbackQuery(cb.id, "\u{1F513} \u0645\u062E\u0627\u0637\u0628 \u0631\u0641\u0639 \u0645\u0633\u062F\u0648\u062F\u06CC \u0634\u062F.", true);
-    const newKb = messageActionsKeyboard(targetToken, msgId, { isBlocked: false });
-    await tg.editMessageText(from.id, msgId, cb.message?.text || "\u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633", {
-      reply_markup: newKb
+    const newKb = messageActionsKeyboard(targetRef, msgId, { isBlocked: false });
+    await tg.editMessageReplyMarkup(cb.message?.chat?.id || from.id, msgId, newKb).catch(() => {
     });
     return;
   }
   if (data.startsWith("note_menu:") || data.startsWith("view_note:")) {
     const targetToken = data.startsWith("note_menu:") ? data.replace("note_menu:", "") : data.replace("view_note:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5097,7 +4980,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data.startsWith("note_add:") || data.startsWith("note_edit:")) {
     const targetToken = data.startsWith("note_add:") ? data.replace("note_add:", "") : data.replace("note_edit:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5125,7 +5008,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data.startsWith("note_del:")) {
     const targetToken = data.replace("note_del:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5150,7 +5033,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data.startsWith("alias:")) {
     const targetToken = data.replace("alias:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5182,7 +5065,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data.startsWith("report:")) {
     const [, targetToken] = data.split(":");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5208,7 +5091,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   if (data.startsWith("report_no_desc:")) {
     const [, targetToken, reportedMidStr] = data.split(":");
     await db.setSetting(`state:${userHash}`, "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5242,27 +5125,29 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data.startsWith("del:")) {
     const srcMsgId = parseInt(data.replace("del:", ""), 10);
-    const mappings = await db.getAllMappingsBySource(userHash, srcMsgId);
-    await db.deletePendingPeekByMessageId(userHash, srcMsgId);
-    for (const mapping of mappings) {
-      try {
-        const recipientUser = await db.getUserByHash(mapping.dest_chat_hash);
-        if (recipientUser) {
-          const destChatId = await decryptTgId(recipientUser.encrypted_tg_id, env.AES_KEY);
-          await tg.deleteMessage(destChatId, mapping.dest_msg_id).catch(() => {
-          });
-          const connGroup = await db.getUserConnectedGroup(recipientUser.user_id_hash);
-          if (connGroup && connGroup.group_id) {
-            await tg.deleteMessage(connGroup.group_id, mapping.dest_msg_id).catch(() => {
+    const albumMidsRaw = await db.getSetting(`album_items:${userHash}:${srcMsgId}`);
+    const targetSrcIds = albumMidsRaw ? albumMidsRaw.split(",").map((s) => parseInt(s, 10)).filter((n) => !isNaN(n)) : [srcMsgId];
+    if (albumMidsRaw) {
+      await db.setSetting(`album_items:${userHash}:${srcMsgId}`, "");
+    }
+    for (const sid of targetSrcIds) {
+      const mappings = await db.getAllMappingsBySource(userHash, sid);
+      await db.deletePendingPeekByMessageId(userHash, sid);
+      for (const mapping of mappings) {
+        try {
+          const recipientUser = await db.getUserByHash(mapping.dest_chat_hash);
+          if (recipientUser) {
+            const destChatId = await decryptTgId(recipientUser.encrypted_tg_id, env.AES_KEY);
+            await tg.deleteMessage(destChatId, mapping.dest_msg_id).catch(() => {
             });
           }
+        } catch (err) {
+          console.warn("Error deleting mapped message in destination:", err);
         }
-      } catch (err) {
-        console.warn("Error deleting mapped message in destination:", err);
       }
+      await tg.deleteMessage(from.id, sid).catch(() => {
+      });
     }
-    await tg.deleteMessage(from.id, srcMsgId).catch(() => {
-    });
     await tg.deleteMessage(from.id, msgId).catch(() => {
     });
     await tg.answerCallbackQuery(cb.id, "\u{1F5D1} \u067E\u06CC\u0627\u0645 \u0648 \u062A\u0645\u0627\u0645 \u0631\u062F\u067E\u0627\u06CC \u0622\u0646 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u067E\u0627\u06A9 \u0634\u062F.", true);
@@ -5270,35 +5155,27 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data === "menu:contacts") {
     await tg.answerCallbackQuery(cb.id);
-    const contacts = await db.getContactsForUser(userHash);
+    const contacts = await db.getContactsWithNotes(userHash, 20);
     if (contacts.length === 0) {
       await tg.editMessageText(from.id, msgId, "\u{1F465} <b>\u0644\u06CC\u0633\u062A \u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627 \u062E\u0627\u0644\u06CC \u0627\u0633\u062A.</b>\n\u0647\u0646\u0648\u0632 \u0628\u0627 \u06A9\u0633\u06CC \u06AF\u0641\u062A\u06AF\u0648 \u0646\u06A9\u0631\u062F\u0647\u200C\u0627\u06CC\u062F.", {
         reply_markup: {
-          inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u0646\u0648", callback_data: "menu:main" }]]
+          inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "menu:main" }]]
         }
       });
       return;
     }
-    const contactItems = [];
-    for (const cHash of contacts.slice(0, 20)) {
-      const cUser = await db.getUserByHash(cHash);
-      if (!cUser)
-        continue;
-      const note = await db.getNote(userHash, cHash);
-      let label = cUser.nickname;
-      if (note?.admin_alias) {
-        label = `${note.admin_alias} (${cUser.nickname})`;
-      }
-      contactItems.push({ label, token: cUser.link_token });
-    }
-    await tg.editMessageText(from.id, msgId, "\u{1F465} <b>\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627:</b>\n\u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A\u060C \u0634\u0631\u0648\u0639 \u0686\u062A\u060C \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC \u06CC\u0627 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A\u060C \u0631\u0648\u06CC \u0646\u0627\u0645 \u0645\u062E\u0627\u0637\u0628 \u0628\u0632\u0646\u06CC\u062F:", {
+    const contactItems = contacts.map((c) => ({
+      label: c.alias ? `${c.alias} (${c.user.nickname})` : c.user.nickname,
+      token: `u${c.user.id}`
+    }));
+    await tg.editMessageText(from.id, msgId, "\u{1F465} <b>\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627:</b>\n\u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A \u06CC\u0627 \u0634\u0631\u0648\u0639 \u0686\u062A\u060C \u0631\u0648\u06CC \u0646\u0627\u0645 \u0645\u062E\u0627\u0637\u0628 \u0628\u0632\u0646\u06CC\u062F:", {
       reply_markup: contactsListKeyboard(contactItems)
     });
     return;
   }
   if (data.startsWith("contact_manage:")) {
     const targetToken = data.replace("contact_manage:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetUser = await db.resolveTargetUser(targetToken);
     if (!targetUser) {
       await tg.answerCallbackQuery(cb.id, "\u274C \u0645\u062E\u0627\u0637\u0628 \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.", true);
       return;
@@ -5321,31 +5198,26 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     return;
   }
   if (data.startsWith("contact_del:")) {
-    const targetToken = data.replace("contact_del:", "");
-    await db.deleteContactByToken(userHash, targetToken);
+    const targetRef = data.replace("contact_del:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
+    if (targetUser) {
+      await db.deleteContact(userHash, targetUser.user_id_hash);
+    }
     await tg.answerCallbackQuery(cb.id, "\u{1F5D1} \u0645\u062E\u0627\u0637\u0628 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u0632 \u0644\u06CC\u0633\u062A \u0634\u0645\u0627 \u062D\u0630\u0641 \u0634\u062F.", true);
-    const contacts = await db.getContactsForUser(userHash);
+    const contacts = await db.getContactsWithNotes(userHash, 20);
     if (contacts.length === 0) {
       await tg.editMessageText(from.id, msgId, "\u{1F465} <b>\u0644\u06CC\u0633\u062A \u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627 \u062E\u0627\u0644\u06CC \u0634\u062F.</b>", {
         reply_markup: {
-          inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0645\u0646\u0648", callback_data: "menu:main" }]]
+          inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "menu:main" }]]
         }
       });
       return;
     }
-    const contactItems = [];
-    for (const cHash of contacts.slice(0, 20)) {
-      const cUser = await db.getUserByHash(cHash);
-      if (!cUser)
-        continue;
-      const note = await db.getNote(userHash, cHash);
-      let label = cUser.nickname;
-      if (note?.admin_alias) {
-        label = `${note.admin_alias} (${cUser.nickname})`;
-      }
-      contactItems.push({ label, token: cUser.link_token });
-    }
-    await tg.editMessageText(from.id, msgId, "\u{1F465} <b>\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627:</b>\n\u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A\u060C \u0634\u0631\u0648\u0639 \u0686\u062A\u060C \u0646\u0627\u0645\u200C\u06AF\u0630\u0627\u0631\u06CC \u06CC\u0627 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A\u060C \u0631\u0648\u06CC \u0646\u0627\u0645 \u0645\u062E\u0627\u0637\u0628 \u0628\u0632\u0646\u06CC\u062F:", {
+    const contactItems = contacts.map((c) => ({
+      label: c.alias ? `${c.alias} (${c.user.nickname})` : c.user.nickname,
+      token: `u${c.user.id}`
+    }));
+    await tg.editMessageText(from.id, msgId, "\u{1F465} <b>\u0645\u062E\u0627\u0637\u0628\u06CC\u0646 \u0634\u0645\u0627:</b>\n\u0628\u0631\u0627\u06CC \u0645\u062F\u06CC\u0631\u06CC\u062A \u06CC\u0627 \u0634\u0631\u0648\u0639 \u0686\u062A\u060C \u0631\u0648\u06CC \u0646\u0627\u0645 \u0645\u062E\u0627\u0637\u0628 \u0628\u0632\u0646\u06CC\u062F:", {
       reply_markup: contactsListKeyboard(contactItems)
     });
     return;
@@ -5361,10 +5233,14 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     return;
   }
   if (data.startsWith("contact_chat:")) {
-    const targetToken = data.replace("contact_chat:", "");
-    const targetUser = await db.getUserByLinkToken(targetToken);
+    const targetRef = data.replace("contact_chat:", "");
+    const targetUser = await db.resolveTargetUser(targetRef);
     if (!targetUser)
       return;
+    if (targetUser.is_bot_blocked === 1) {
+      await tg.answerCallbackQuery(cb.id, "\u274C \u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A.", true);
+      return;
+    }
     await db.setSetting(`state:${userHash}`, `target:${targetUser.user_id_hash}`);
     await db.setSetting(`last_target:${userHash}`, targetUser.user_id_hash);
     await tg.answerCallbackQuery(cb.id);
@@ -5382,7 +5258,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     const botMode = await db.getBotMode();
     const isGlobalRandom = await db.isGlobalRandomChatEnabled();
     await tg.editMessageText(from.id, msgId, "\u{1F6E1} <b>\u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u062F\u0645\u06CC\u0646 Faceless:</b>", {
-      reply_markup: adminPanelKeyboard2(shieldEnabled, shieldRate, botMode, isGlobalRandom)
+      reply_markup: adminPanelKeyboard(shieldEnabled, shieldRate, botMode, isGlobalRandom)
     });
     return;
   }
@@ -5395,7 +5271,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     const botMode = await db.getBotMode();
     const isGlobalRandom = await db.isGlobalRandomChatEnabled();
     await tg.editMessageText(from.id, msgId, "\u{1F6E1} <b>\u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u062F\u0645\u06CC\u0646 Faceless:</b>", {
-      reply_markup: adminPanelKeyboard2(next, shieldRate, botMode, isGlobalRandom)
+      reply_markup: adminPanelKeyboard(next, shieldRate, botMode, isGlobalRandom)
     });
     return;
   }
@@ -5412,7 +5288,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     const shieldRate = await db.getSetting("shield_rate", env.DEFAULT_RATE_LIMIT_PER_MINUTE || "5");
     const botMode = await db.getBotMode();
     await tg.editMessageText(from.id, msgId, "\u{1F6E1} <b>\u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u062F\u0645\u06CC\u0646 Faceless:</b>", {
-      reply_markup: adminPanelKeyboard2(shieldEnabled, shieldRate, botMode, next)
+      reply_markup: adminPanelKeyboard(shieldEnabled, shieldRate, botMode, next)
     });
     return;
   }
@@ -5429,7 +5305,7 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     const shieldRate = await db.getSetting("shield_rate", env.DEFAULT_RATE_LIMIT_PER_MINUTE || "5");
     const isGlobalRandom = await db.isGlobalRandomChatEnabled();
     await tg.editMessageText(from.id, msgId, "\u{1F6E1} <b>\u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u062F\u0645\u06CC\u0646 Faceless:</b>", {
-      reply_markup: adminPanelKeyboard2(shieldEnabled, shieldRate, nextMode, isGlobalRandom)
+      reply_markup: adminPanelKeyboard(shieldEnabled, shieldRate, nextMode, isGlobalRandom)
     });
     return;
   }
@@ -5444,22 +5320,27 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
   }
   if (data === "admin:stats" && isAdmin) {
     await tg.answerCallbackQuery(cb.id);
-    const totalUsers = await db.getAllUsersCount();
-    const totalMessages = await db.getMessagesCount();
-    const bannedCount = await db.getBannedUsersCount();
-    const shieldEnabled = await db.getSetting("shield_enabled", env.DEFAULT_SHIELD_ENABLED || "false") === "true";
-    const shieldRate = await db.getSetting("shield_rate", env.DEFAULT_RATE_LIMIT_PER_MINUTE || "5");
+    const [totalUsers, totalMessages, bannedCount, randomStats, shieldEnabled, shieldRate] = await Promise.all([
+      db.getAllUsersCount(),
+      db.getMessagesCount(),
+      db.getBannedUsersCount(),
+      db.getRandomChatStats(),
+      db.getSetting("shield_enabled", env.DEFAULT_SHIELD_ENABLED || "false"),
+      db.getSetting("shield_rate", env.DEFAULT_RATE_LIMIT_PER_MINUTE || "5")
+    ]);
     const statsTxt = `\u{1F4CA} <b>\u0622\u0645\u0627\u0631 \u06A9\u0644\u06CC \u0633\u06CC\u0633\u062A\u0645 Faceless:</b>
 
-\u{1F465} \u062A\u0639\u062F\u0627\u062F \u06A9\u0644 \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u062B\u0628\u062A\u200C\u0634\u062F\u0647: <b>${totalUsers}</b>
-\u{1F4AC} \u062A\u0639\u062F\u0627\u062F \u06A9\u0644 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u0631\u062F \u0648 \u0628\u062F\u0644 \u0634\u062F\u0647: <b>${totalMessages}</b>
-\u{1F6AB} \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u0645\u0633\u062F\u0648\u062F \u0634\u062F\u0647 \u0633\u0631\u0627\u0633\u0631\u06CC: <b>${bannedCount}</b>
+\u{1F465} \u06A9\u0644 \u06A9\u0627\u0631\u0628\u0631\u0627\u0646: <b>${totalUsers}</b>
+\u{1F4AC} \u06A9\u0644 \u067E\u06CC\u0627\u0645\u200C\u0647\u0627: <b>${totalMessages}</b>
+\u{1F6AB} \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u0645\u0633\u062F\u0648\u062F: <b>${bannedCount}</b>
 
-\u{1F6E1} \u0648\u0636\u0639\u06CC\u062A \u0633\u067E\u0631 \u0633\u0631\u0627\u0633\u0631\u06CC: <b>${shieldEnabled ? "\u0641\u0639\u0627\u0644 \u2705" : "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u274C"}</b>
-\u23F1 \u0633\u0642\u0641 \u0636\u062F \u0627\u0633\u067E\u0645 \u0633\u0631\u0627\u0633\u0631\u06CC: <b>${shieldRate} \u067E\u06CC\u0627\u0645 \u062F\u0631 \u062F\u0642\u06CC\u0642\u0647</b>`;
+\u{1F3B2} \u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC \u0641\u0639\u0627\u0644: <b>${randomStats.activeSessionsCount}</b>
+\u{1F50D} \u062F\u0631 \u0635\u0641 \u0627\u0646\u062A\u0638\u0627\u0631: <b>${randomStats.queueCount}</b>
+
+\u{1F6E1} \u0633\u067E\u0631 \u0633\u0631\u0627\u0633\u0631\u06CC: <b>${shieldEnabled === "true" ? "\u0641\u0639\u0627\u0644 \u2705" : "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644 \u274C"}</b> (${shieldRate}/\u062F\u0642\u06CC\u0642\u0647)`;
     await tg.editMessageText(from.id, msgId, statsTxt, {
       reply_markup: {
-        inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u067E\u0646\u0644 \u0627\u062F\u0645\u06CC\u0646", callback_data: "admin:panel" }]]
+        inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "admin:panel" }]]
       }
     });
     return;
@@ -5473,13 +5354,15 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     );
     return;
   }
-  if (data === "admin:bans" && isAdmin) {
+  if ((data === "admin:bans" || data.startsWith("admin:bans:page:")) && isAdmin) {
     await tg.answerCallbackQuery(cb.id);
-    const bannedUsers = await db.getBannedUsers();
-    if (bannedUsers.length === 0) {
+    const page = data.startsWith("admin:bans:page:") ? Math.max(0, parseInt(data.replace("admin:bans:page:", ""), 10) || 0) : 0;
+    const pageSize = 15;
+    const bannedUsers = await db.getBannedUsers(page * pageSize, pageSize);
+    if (bannedUsers.length === 0 && page === 0) {
       await tg.editMessageText(from.id, msgId, "\u{1F6AB} <b>\u0647\u06CC\u0686 \u06A9\u0627\u0631\u0628\u0631\u06CC \u062F\u0631 \u0644\u06CC\u0633\u062A \u0645\u0633\u062F\u0648\u062F\u0647\u0627\u06CC \u0633\u0631\u0627\u0633\u0631\u06CC \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F.</b>", {
         reply_markup: {
-          inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u067E\u0646\u0644 \u0627\u062F\u0645\u06CC\u0646", callback_data: "admin:panel" }]]
+          inline_keyboard: [[{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "admin:panel" }]]
         }
       });
       return;
@@ -5487,12 +5370,19 @@ ${escapeHtml3(p.caption_content)}` : msgHeader : p.caption_content || void 0;
     const kbRows = [];
     for (const bUser of bannedUsers) {
       kbRows.push([
-        { text: `\u{1F464} ${bUser.nickname}`, callback_data: `admin:panel` },
-        { text: "\u{1F513} \u0631\u0641\u0639 \u0645\u0633\u062F\u0648\u062F\u06CC", callback_data: `admin:unban:${bUser.link_token}` }
+        { text: `\u{1F464} ${bUser.nickname}`, callback_data: "admin:panel" },
+        { text: "\u{1F513} \u0631\u0641\u0639 \u0645\u0633\u062F\u0648\u062F\u06CC", callback_data: `admin:unban:${bUser.link_token}`, style: "success" }
       ]);
     }
-    kbRows.push([{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u067E\u0646\u0644 \u0627\u062F\u0645\u06CC\u0646", callback_data: "admin:panel" }]);
-    await tg.editMessageText(from.id, msgId, `\u{1F6AB} <b>\u0644\u06CC\u0633\u062A \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u0645\u0633\u062F\u0648\u062F \u0634\u062F\u0647 (${bannedUsers.length} \u0646\u0641\u0631):</b>`, {
+    const navRow = [];
+    if (page > 0)
+      navRow.push({ text: "\u25C0\uFE0F \u0642\u0628\u0644\u06CC", callback_data: `admin:bans:page:${page - 1}` });
+    if (bannedUsers.length === pageSize)
+      navRow.push({ text: "\u0628\u0639\u062F\u06CC \u25B6\uFE0F", callback_data: `admin:bans:page:${page + 1}` });
+    if (navRow.length > 0)
+      kbRows.push(navRow);
+    kbRows.push([{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "admin:panel" }]);
+    await tg.editMessageText(from.id, msgId, `\u{1F6AB} <b>\u0644\u06CC\u0633\u062A \u06A9\u0627\u0631\u0628\u0631\u0627\u0646 \u0645\u0633\u062F\u0648\u062F (\u0635\u0641\u062D\u0647 ${page + 1}):</b>`, {
       reply_markup: { inline_keyboard: kbRows }
     });
     return;
@@ -5554,21 +5444,29 @@ async function handleEditedMessage(editedMsg, env, db, tg) {
   if (!recipientUser)
     return;
   const senderUser = await db.getUserByHash(senderHash);
-  const senderToken = senderUser?.link_token || "";
-  const noteRow = await db.getNote(mapping.dest_chat_hash, senderHash);
-  const isBlockedSender = await db.isBlocked(mapping.dest_chat_hash, senderHash);
-  let senderDisplayName = senderUser?.nickname || "";
-  if (noteRow?.admin_alias) {
-    senderDisplayName = `${noteRow.admin_alias} [${senderUser?.nickname}]`;
+  const activeRandom = await db.getActiveRandomPartner(senderHash);
+  const isRandomSession = activeRandom === mapping.dest_chat_hash;
+  let actionsKeyboard;
+  let msgHeader = "";
+  if (isRandomSession) {
+    actionsKeyboard = randomChatSessionKeyboard();
+  } else {
+    const senderRef = senderUser ? `u${senderUser.id}` : "";
+    const noteRow = await db.getNote(mapping.dest_chat_hash, senderHash);
+    const isBlockedSender = await db.isBlocked(mapping.dest_chat_hash, senderHash);
+    let senderDisplayName = senderUser?.nickname || "";
+    if (noteRow?.admin_alias) {
+      senderDisplayName = `${noteRow.admin_alias} [${senderUser?.nickname}]`;
+    }
+    actionsKeyboard = messageActionsKeyboard(senderRef, editedMsg.message_id, {
+      isBlocked: isBlockedSender,
+      hasNote: !!noteRow?.note_text,
+      hasAlias: !!noteRow?.admin_alias,
+      senderDisplayName
+    });
+    const headerSettings = await db.getMessageHeaderSettings(mapping.dest_chat_hash);
+    msgHeader = buildMessageHeader(senderUser?.nickname || "", noteRow?.admin_alias, headerSettings);
   }
-  const actionsKeyboard = messageActionsKeyboard(senderToken, editedMsg.message_id, {
-    isBlocked: isBlockedSender,
-    hasNote: !!noteRow?.note_text,
-    hasAlias: !!noteRow?.admin_alias,
-    senderDisplayName
-  });
-  const headerSettings = await db.getMessageHeaderSettings(mapping.dest_chat_hash);
-  const msgHeader = buildMessageHeader(senderUser?.nickname || "", noteRow?.admin_alias, headerSettings);
   const newText = editedMsg.text || "";
   const newCaption = editedMsg.caption || "";
   const formattedNewText = msgHeader ? `${msgHeader}
@@ -5686,271 +5584,6 @@ async function handleMessageReaction(reactionUpdate, env, db, tg) {
     await tg.setMessageReaction(targetChatId, targetMsgId, reactionUpdate.new_reaction);
   } catch (e) {
     console.warn("Failed to mirror message reaction:", e);
-  }
-}
-
-// src/handlers/forum.ts
-function escapeHtml5(str = "") {
-  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-async function handleForumMessage(msg, env, db, tg) {
-  const threadId = msg.message_thread_id;
-  const chatId = msg.chat.id;
-  if (!threadId || msg.from?.is_bot)
-    return;
-  if (msg.from) {
-    const senderInGroupHash = await hashUserId(msg.from.id, env.SECRET_SALT);
-    const auth = await authorizeUserAction(db, senderInGroupHash, "interact_group");
-    if (!auth.authorized) {
-      await tg.sendMessage(chatId, "\u26D4\uFE0F \u062D\u0633\u0627\u0628 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0634\u0645\u0627 \u0645\u0633\u062F\u0648\u062F \u0634\u062F\u0647 \u0627\u0633\u062A \u0648 \u0627\u0645\u06A9\u0627\u0646 \u062A\u0639\u0627\u0645\u0644 \u062F\u0631 \u0627\u06CC\u0646 \u0631\u0628\u0627\u062A \u0631\u0627 \u0646\u062F\u0627\u0631\u06CC\u062F.", {
-        message_thread_id: threadId
-      }).catch(() => {
-      });
-      return;
-    }
-    const currentState = await db.getSetting(`state:${senderInGroupHash}`);
-    if (currentState) {
-      if (currentState.startsWith("alias:set:")) {
-        const targetToken = currentState.replace("alias:set:", "");
-        const targetUser = await db.getUserByLinkToken(targetToken);
-        await db.setSetting(`state:${senderInGroupHash}`, "");
-        if (targetUser) {
-          const text = (msg.text || "").trim();
-          if (text === "\u062D\u0630\u0641" || text === "/remove") {
-            await db.saveAdminAlias(senderInGroupHash, targetUser.user_id_hash, "");
-            const defaultTitle = `\u{1F4AC} \u0646\u0627\u0634\u0646\u0627\u0633: ${targetUser.nickname}`.slice(0, 100);
-            await tg.editForumTopic(chatId, threadId, defaultTitle).catch(() => {
-            });
-            await tg.sendMessage(chatId, `\u2705 \u0646\u0627\u0645 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC \u062D\u0630\u0641 \u0634\u062F \u0648 \u0639\u0646\u0648\u0627\u0646 \u062A\u0627\u067E\u06CC\u06A9 \u0628\u0647 \xAB${defaultTitle}\xBB \u0628\u0627\u0632\u06AF\u0634\u062A.
-\u{1F512} <i>(\u0627\u06CC\u0646 \u067E\u06CC\u0627\u0645 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`, {
-              message_thread_id: threadId
-            });
-            return;
-          }
-          const aliasName = text.slice(0, 30);
-          await db.saveAdminAlias(senderInGroupHash, targetUser.user_id_hash, aliasName);
-          const updatedTitle = `${aliasName} | ${targetUser.nickname}`.slice(0, 100);
-          await tg.editForumTopic(chatId, threadId, updatedTitle).catch(() => {
-          });
-          await tg.sendMessage(chatId, `\u2705 \u0646\u0627\u0645 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC <b>\xAB${aliasName}\xBB</b> \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0631\u0627\u06CC \u0645\u062E\u0627\u0637\u0628 ${targetUser.nickname} \u062B\u0628\u062A \u0634\u062F.
-\u{1F512} <i>(\u0627\u06CC\u0646 \u067E\u06CC\u0627\u0645 \u06A9\u0627\u0645\u0644\u0627\u064B \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0627\u0633\u062A \u0648 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`, {
-            message_thread_id: threadId
-          });
-          return;
-        }
-      }
-      if (currentState.startsWith("note:")) {
-        const targetToken = currentState.replace("note:", "");
-        const targetUser = await db.getUserByLinkToken(targetToken);
-        await db.setSetting(`state:${senderInGroupHash}`, "");
-        if (targetUser) {
-          const text = (msg.text || "").trim();
-          await db.saveNote(senderInGroupHash, targetUser.user_id_hash, text);
-          await tg.sendMessage(
-            chatId,
-            `\u2705 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0628\u0631\u0627\u06CC <b>${targetUser.nickname}</b> \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0630\u062E\u06CC\u0631\u0647 \u0634\u062F:
-<blockquote>${escapeHtml5(text)}</blockquote>
-\u{1F512} <i>(\u0627\u06CC\u0646 \u06CC\u0627\u062F\u062F\u0627\u0634\u062A \u06A9\u0627\u0645\u0644\u0627\u064B \u0645\u062D\u0631\u0645\u0627\u0646\u0647 \u0627\u0633\u062A \u0648 \u0628\u0631\u0627\u06CC \u0637\u0631\u0641 \u0645\u0642\u0627\u0628\u0644 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F)</i>`,
-            {
-              message_thread_id: threadId,
-              reply_markup: noteDetailsKeyboard(targetToken)
-            }
-          );
-          return;
-        }
-      }
-    }
-  }
-  const mapping = await db.getTopicMapping(chatId, threadId);
-  if (!mapping)
-    return;
-  const senderUser = await db.getUserByHash(mapping.sender_hash);
-  if (!senderUser)
-    return;
-  const recipientUser = await db.getUserByHash(mapping.recipient_hash);
-  if (!recipientUser || recipientUser.is_banned === 1)
-    return;
-  const senderTgId = await decryptTgId(senderUser.encrypted_tg_id, env.AES_KEY);
-  try {
-    const recipientToken = recipientUser?.link_token || "";
-    const noteRow = await db.getNote(senderUser.user_id_hash, mapping.recipient_hash);
-    const isBlocked = await db.isBlocked(senderUser.user_id_hash, mapping.recipient_hash);
-    const recipientDisplayName = recipientUser?.nickname || "\u0645\u062E\u0627\u0637\u0628";
-    const actionsKeyboard = messageActionsKeyboard(recipientToken, msg.message_id, {
-      isBlocked,
-      hasNote: !!noteRow?.note_text,
-      senderDisplayName: recipientDisplayName
-    });
-    let replyToMsgId = void 0;
-    if (msg.reply_to_message?.message_id) {
-      const v2Map = await db.getMappingV2ByDest(chatId, msg.reply_to_message.message_id);
-      if (v2Map) {
-        replyToMsgId = v2Map.src_msg_id;
-      } else {
-        const prevMapping = await db.getMappingByDestMsgId(msg.reply_to_message.message_id);
-        if (prevMapping && prevMapping.src_chat_hash === mapping.sender_hash) {
-          replyToMsgId = prevMapping.src_msg_id;
-        }
-      }
-    }
-    const filters = await db.getMediaFilters(senderUser.user_id_hash);
-    const msgText = msg.text || msg.caption || "";
-    const hasLink = /(https?:\/\/|t\.me\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\b)/i.test(msgText);
-    const isPeekMode = recipientUser?.delivery_mode === "peek";
-    if (msg.media_group_id) {
-      await db.addToMediaGroupBuffer(
-        msg.media_group_id,
-        mapping.recipient_hash,
-        mapping.sender_hash,
-        chatId,
-        msg.message_id,
-        replyToMsgId
-      );
-      const lockKey = `mg:${msg.media_group_id}`;
-      const isLeader = await db.acquireUserLock(lockKey, 5e3);
-      if (!isLeader) {
-        return;
-      }
-      let lastCount = 0;
-      let stableTicks = 0;
-      const maxWait = 2500;
-      const interval = 250;
-      const startTime = Date.now();
-      while (Date.now() - startTime < maxWait) {
-        await new Promise((resolve) => setTimeout(resolve, interval));
-        const currentCount = await db.getMediaGroupBufferCount(msg.media_group_id);
-        if (currentCount > 0 && currentCount === lastCount) {
-          stableTicks++;
-          if (stableTicks >= 2) {
-            break;
-          }
-        } else {
-          stableTicks = 0;
-          lastCount = currentCount;
-        }
-      }
-      const albumItems = await db.clearMediaGroupBuffer(msg.media_group_id);
-      await db.releaseUserLock(lockKey);
-      if (albumItems.length === 0) {
-        return;
-      }
-      const messageIds = albumItems.map((it) => it.message_id);
-      if (isPeekMode) {
-        for (const it of albumItems) {
-          await db.addPendingPeek(
-            mapping.sender_hash,
-            mapping.recipient_hash,
-            chatId,
-            it.message_id,
-            recipientToken,
-            it.reply_to_msg_id || replyToMsgId
-          );
-        }
-        const unreadPeeks = await db.getPendingPeeksByToken(mapping.sender_hash, recipientToken);
-        const count = unreadPeeks.length;
-        const peekPrompt = `\u{1F4E9} <b>\u0622\u0644\u0628\u0648\u0645 \u062C\u062F\u06CC\u062F\u06CC \u0634\u0627\u0645\u0644 ${messageIds.length} \u0631\u0633\u0627\u0646\u0647 \u0627\u0632 \u0637\u0631\u0641 \u0645\u062E\u0627\u0637\u0628 (${recipientDisplayName}) \u062F\u0627\u0631\u06CC\u062F!</b>
-
-\u0628\u0631\u0627\u06CC \u0645\u0634\u0627\u0647\u062F\u0647 \u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u0628\u0632\u0646\u06CC\u062F:`;
-        const peekMsg = await tg.sendMessage(senderTgId, peekPrompt, {
-          reply_markup: peekActionsKeyboard(recipientToken, count),
-          reply_to_message_id: replyToMsgId
-        });
-        for (const mid of messageIds) {
-          await db.saveMessageMapping(mapping.recipient_hash, mid, mapping.sender_hash, peekMsg.message_id);
-          await db.saveMessageMappingV2(chatId, mid, senderTgId, peekMsg.message_id, "peek");
-        }
-        await tg.sendMessage(chatId, "\u2705 \u067E\u0627\u0633\u062E \u0622\u0644\u0628\u0648\u0645 \u0634\u0645\u0627 \u0628\u0627 \u062D\u0627\u0644\u062A \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (\u0628\u0647 \u0645\u062D\u0636 \u0645\u0634\u0627\u0647\u062F\u0647 \u062A\u0648\u0633\u0637 \u0645\u062E\u0627\u0637\u0628\u060C \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646 \u062F\u0631 \u0627\u06CC\u0646 \u062A\u0627\u067E\u06CC\u06A9 \u0627\u0631\u0633\u0627\u0644 \u0645\u06CC\u200C\u0634\u0648\u062F).", {
-          message_thread_id: threadId,
-          reply_to_message_id: msg.message_id
-        });
-        await db.recordConversation(senderUser.user_id_hash, mapping.recipient_hash);
-        return;
-      }
-      const copiedList = await tg.copyMessages(senderTgId, chatId, messageIds, {
-        reply_to_message_id: replyToMsgId
-      });
-      for (let i = 0; i < messageIds.length; i++) {
-        const orig = messageIds[i];
-        const cop = copiedList[i]?.message_id;
-        if (cop) {
-          await db.saveMessageMapping(mapping.recipient_hash, orig, mapping.sender_hash, cop);
-          await db.saveMessageMappingV2(chatId, orig, senderTgId, cop, "direct");
-        }
-      }
-      await tg.sendMessage(senderTgId, `\u{1F4CE} <b>\u0622\u0644\u0628\u0648\u0645 \u0627\u0631\u0633\u0627\u0644\u06CC \u0627\u0632 \u0637\u0631\u0641 \u0645\u062E\u0627\u0637\u0628 (${recipientDisplayName})</b>`, {
-        reply_markup: actionsKeyboard
-      }).catch(() => {
-      });
-      await tg.sendMessage(chatId, "\u2705 \u0622\u0644\u0628\u0648\u0645 \u0634\u0645\u0627 \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0628\u0631\u0627\u06CC \u0645\u062E\u0627\u0637\u0628 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.", {
-        message_thread_id: threadId,
-        reply_to_message_id: msg.message_id
-      });
-      await db.recordConversation(senderUser.user_id_hash, mapping.recipient_hash);
-      return;
-    }
-    if (isPeekMode) {
-      await db.addPendingPeek(
-        mapping.sender_hash,
-        mapping.recipient_hash,
-        chatId,
-        msg.message_id,
-        recipientToken,
-        replyToMsgId
-      );
-      const unreadPeeks = await db.getPendingPeeksByToken(mapping.sender_hash, recipientToken);
-      const count = unreadPeeks.length;
-      const countText = count > 1 ? ` (\u0634\u0627\u0645\u0644 ${count} \u067E\u06CC\u0627\u0645 \u062C\u062F\u06CC\u062F)` : "";
-      const peekPrompt = `\u{1F4E9} <b>\u067E\u0627\u0633\u062E \u062C\u062F\u06CC\u062F\u06CC \u0627\u0632 \u0637\u0631\u0641 \u0645\u062E\u0627\u0637\u0628 (${recipientDisplayName}) \u062F\u0627\u0631\u06CC\u062F!${countText}</b>
-
-\u0628\u0631\u0627\u06CC \u0645\u0634\u0627\u0647\u062F\u0647 \u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u0628\u0632\u0646\u06CC\u062F:`;
-      const peekMsg = await tg.sendMessage(senderTgId, peekPrompt, {
-        reply_markup: peekActionsKeyboard(recipientToken, count),
-        reply_to_message_id: replyToMsgId
-      });
-      await db.saveMessageMapping(mapping.recipient_hash, msg.message_id, mapping.sender_hash, peekMsg.message_id);
-      await db.saveMessageMappingV2(chatId, msg.message_id, senderTgId, peekMsg.message_id, "peek");
-      await tg.sendMessage(chatId, "\u2705 \u067E\u0627\u0633\u062E \u0634\u0645\u0627 \u0628\u0627 \u062D\u0627\u0644\u062A \u067E\u06CC\u0634\u200C\u0646\u0645\u0627\u06CC\u0634 \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (\u0628\u0647 \u0645\u062D\u0636 \u0645\u0634\u0627\u0647\u062F\u0647 \u062A\u0648\u0633\u0637 \u0645\u062E\u0627\u0637\u0628\u060C \u0631\u0633\u06CC\u062F \u0633\u06CC\u0646 \u062F\u0631 \u0627\u06CC\u0646 \u062A\u0627\u067E\u06CC\u06A9 \u0627\u0631\u0633\u0627\u0644 \u0645\u06CC\u200C\u0634\u0648\u062F).", {
-        message_thread_id: threadId,
-        reply_to_message_id: msg.message_id
-      });
-    } else {
-      let copied;
-      if (filters.allow_web_preview === 0 && hasLink && msg.text) {
-        copied = await tg.sendMessage(senderTgId, msg.text, {
-          reply_markup: actionsKeyboard,
-          reply_to_message_id: replyToMsgId,
-          disable_web_page_preview: true
-        });
-      } else {
-        try {
-          copied = await tg.copyMessage(senderTgId, chatId, msg.message_id, {
-            reply_markup: actionsKeyboard,
-            reply_to_message_id: replyToMsgId
-          });
-        } catch {
-          copied = await tg.copyMessage(senderTgId, chatId, msg.message_id, {
-            reply_markup: actionsKeyboard
-          });
-        }
-      }
-      await db.saveMessageMapping(mapping.recipient_hash, msg.message_id, mapping.sender_hash, copied.message_id);
-      await db.saveMessageMappingV2(chatId, msg.message_id, senderTgId, copied.message_id, "direct");
-    }
-    await db.recordConversation(senderUser.user_id_hash, mapping.recipient_hash);
-  } catch (e) {
-    if (isUserBlockedBotError(e)) {
-      await tg.sendMessage(
-        chatId,
-        "\u26A0\uFE0F <b>\u0627\u0631\u0633\u0627\u0644 \u067E\u0627\u0633\u062E \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F:</b>\n\u0627\u06CC\u0646 \u0645\u062E\u0627\u0637\u0628 \u0646\u0627\u0634\u0646\u0627\u0633 \u0631\u0628\u0627\u062A \u0631\u0627 \u0645\u062A\u0648\u0642\u0641 \u06CC\u0627 \u0645\u0633\u062F\u0648\u062F \u06A9\u0631\u062F\u0647 \u0627\u0633\u062A \u0648 \u067E\u06CC\u0627\u0645 \u0634\u0645\u0627 \u062A\u062D\u0648\u06CC\u0644 \u062F\u0627\u062F\u0647 \u0646\u0634\u062F.",
-        {
-          message_thread_id: threadId,
-          reply_to_message_id: msg.message_id
-        }
-      ).catch(() => {
-      });
-      return;
-    }
-    console.error("Failed to route forum reply to user:", e);
   }
 }
 
@@ -6307,23 +5940,35 @@ var src_default = {
         }
         let commandsStatus = "ok";
         try {
-          await tg.setMyCommands([
+          await tg.setMySettings({
+            has_topics_enabled: true,
+            has_topic_sidebar: true,
+            allows_users_to_create_topics: false
+          });
+          const userCommands = [
             { command: "start", description: "\u0634\u0631\u0648\u0639 \u0648 \u062F\u0631\u06CC\u0627\u0641\u062A \u0644\u06CC\u0646\u06A9 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC" },
             { command: "menu", description: "\u0628\u0627\u0632 \u06A9\u0631\u062F\u0646 \u0645\u0646\u0648\u06CC \u0627\u0635\u0644\u06CC" },
             { command: "mylink", description: "\u0645\u062F\u06CC\u0631\u06CC\u062A \u0648 \u062F\u0631\u06CC\u0627\u0641\u062A \u0644\u06CC\u0646\u06A9 \u0627\u062E\u062A\u0635\u0627\u0635\u06CC" },
+            { command: "random", description: "\u0634\u0631\u0648\u0639 \u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC \u0646\u0627\u0634\u0646\u0627\u0633" },
+            { command: "next", description: "\u0647\u0645\u200C\u0635\u062D\u0628\u062A \u0628\u0639\u062F\u06CC \u062F\u0631 \u0686\u062A \u062A\u0635\u0627\u062F\u0641\u06CC" },
+            { command: "resume", description: "\u0627\u062F\u0627\u0645\u0647 \u0622\u062E\u0631\u06CC\u0646 \u06AF\u0641\u062A\u06AF\u0648" },
             { command: "contacts", description: "\u0645\u0634\u0627\u0647\u062F\u0647 \u0648 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0645\u062E\u0627\u0637\u0628\u06CC\u0646" },
-            { command: "settings", description: "\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u0644\u0642\u0628\u060C \u0633\u0631\u0628\u0631\u06AF \u0648 \u0641\u06CC\u0644\u062A\u0631\u0647\u0627" },
-            { command: "connect", description: "\u0627\u062A\u0635\u0627\u0644 \u0631\u0628\u0627\u062A \u0628\u0647 \u06AF\u0631\u0648\u0647 \u062A\u0627\u067E\u06CC\u06A9\u200C\u062F\u0627\u0631" },
+            { command: "settings", description: "\u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u06A9\u0627\u0631\u0628\u0631\u06CC \u0648 \u0641\u06CC\u0644\u062A\u0631\u0647\u0627" },
+            { command: "cancel", description: "\u0644\u063A\u0648 \u0639\u0645\u0644\u06CC\u0627\u062A \u06CC\u0627 \u067E\u0627\u06CC\u0627\u0646 \u0686\u062A" },
             { command: "help", description: "\u0631\u0627\u0647\u0646\u0645\u0627 \u0648 \u0627\u0635\u0648\u0644 \u0627\u0645\u0646\u06CC\u062A" }
-          ]);
-          await tg.setMyCommands(
-            [
-              { command: "connect", description: "\u0627\u062A\u0635\u0627\u0644 \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647 \u0628\u0647 \u062D\u0633\u0627\u0628 \u0646\u0627\u0634\u0646\u0627\u0633 \u0634\u0645\u0627" },
-              { command: "disconnect", description: "\u0642\u0637\u0639 \u0627\u062A\u0635\u0627\u0644 \u0627\u06CC\u0646 \u06AF\u0631\u0648\u0647" },
-              { command: "status", description: "\u0628\u0631\u0631\u0633\u06CC \u0648\u0636\u0639\u06CC\u062A \u0627\u062A\u0635\u0627\u0644 \u06AF\u0631\u0648\u0647" }
-            ],
-            { type: "all_group_chats" }
-          );
+          ];
+          await tg.setMyCommands(userCommands, { type: "all_private_chats" });
+          const adminIds = (env.ADMIN_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
+          for (const aid of adminIds) {
+            const numId = parseInt(aid, 10);
+            if (!isNaN(numId)) {
+              await tg.setMyCommands(
+                [...userCommands, { command: "admin", description: "\u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0627\u062F\u0645\u06CC\u0646" }],
+                { type: "chat", chat_id: numId }
+              ).catch(() => {
+              });
+            }
+          }
         } catch (cmdErr) {
           commandsStatus = `warning: ${cmdErr?.message || cmdErr}`;
         }
@@ -6483,16 +6128,12 @@ var src_default = {
       }
       const runner = (async () => {
         try {
+          if (Math.random() < 0.02) {
+            await db.cleanupExpiredRecords();
+          }
           if (update.message) {
             if (update.message.chat.type === "private") {
               await handleMessage(update.message, env, db, tg);
-            } else if (update.message.chat.type === "supergroup" || update.message.chat.type === "group") {
-              const text = (update.message.text || "").trim();
-              if (text.startsWith("/")) {
-                await handleMessage(update.message, env, db, tg);
-              } else {
-                await handleForumMessage(update.message, env, db, tg);
-              }
             }
           } else if (update.callback_query) {
             await handleCallbackQuery(update.callback_query, env, db, tg);
@@ -6500,6 +6141,48 @@ var src_default = {
             await handleEditedMessage(update.edited_message, env, db, tg);
           } else if (update.message_reaction) {
             await handleMessageReaction(update.message_reaction, env, db, tg);
+          } else if (update.my_chat_member) {
+            const mcm = update.my_chat_member;
+            if (mcm.chat.type === "private") {
+              const userHash = await hashUserId(mcm.from.id, env.SECRET_SALT);
+              const newStatus = mcm.new_chat_member?.status;
+              if (newStatus === "kicked" || newStatus === "left") {
+                await db.setUserBotBlocked(userHash, true);
+                await db.removeFromRandomQueue(userHash);
+                await db.endRandomSession(userHash);
+              } else if (newStatus === "member") {
+                await db.setUserBotBlocked(userHash, false);
+              }
+            }
+          } else if (update.inline_query) {
+            const iq = update.inline_query;
+            const userHash = await hashUserId(iq.from.id, env.SECRET_SALT);
+            const user = await db.getUserByHash(userHash);
+            const botUsername = env.BOT_USERNAME || "facelesscahtbot";
+            if (user && user.is_banned === 0) {
+              const isCustom = await db.getSetting(`custom_link:${userHash}`) === "1";
+              const linkParam = isCustom ? user.link_token : `u_${user.link_token}`;
+              const linkUrl = `https://t.me/${botUsername}?start=${linkParam}`;
+              await tg.answerInlineQuery(iq.id, [
+                {
+                  type: "article",
+                  id: `link_${user.id}`,
+                  title: "\u{1F517} \u0627\u0631\u0633\u0627\u0644 \u0644\u06CC\u0646\u06A9 \u0646\u0627\u0634\u0646\u0627\u0633 \u0645\u0646",
+                  description: "\u06A9\u0627\u0631\u062A \u062F\u0639\u0648\u062A \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u0631\u0627 \u062F\u0631 \u0627\u06CC\u0646 \u0686\u062A \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646",
+                  input_message_content: {
+                    message_text: `\u{1F3AD} <b>\u0644\u06CC\u0646\u06A9 \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633 \u0645\u0646 \u062F\u0631 Faceless</b>
+
+\u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0632\u06CC\u0631 \u0628\u0632\u0646 \u0648 \u0647\u0631 \u062D\u0631\u0641\u06CC \u062F\u0627\u0631\u06CC \u06A9\u0627\u0645\u0644\u0627\u064B \u0646\u0627\u0634\u0646\u0627\u0633 \u0628\u0647\u0645 \u0628\u0641\u0631\u0633\u062A:`,
+                    parse_mode: "HTML"
+                  },
+                  reply_markup: {
+                    inline_keyboard: [[{ text: "\u{1F48C} \u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u0627\u0645 \u0646\u0627\u0634\u0646\u0627\u0633", url: linkUrl }]]
+                  }
+                }
+              ]);
+            } else {
+              await tg.answerInlineQuery(iq.id, [], { cache_time: 5 });
+            }
           }
         } catch (e) {
           console.error("Unhandled error in update processing:", e);

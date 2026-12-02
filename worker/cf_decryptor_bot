@@ -2295,6 +2295,9 @@ var require_aes_js = __commonJS({
   }
 });
 
+// src/index.js
+import crypto6 from "node:crypto";
+
 // src/bot/telegram.js
 var TelegramBot = class {
   constructor(token) {
@@ -2302,17 +2305,33 @@ var TelegramBot = class {
     this.baseUrl = `https://api.telegram.org/bot${token}`;
     this.fileBaseUrl = `https://api.telegram.org/file/bot${token}`;
   }
-  async call(method, body) {
-    const res = await fetch(`${this.baseUrl}/${method}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    const json = await res.json();
-    if (!json.ok) {
-      console.error(`Telegram API error [${method}]:`, json);
+  async call(method, body, retries = 2) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(`${this.baseUrl}/${method}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const json = await res.json();
+        if (!json.ok) {
+          if (json.error_code === 429 && json.parameters?.retry_after && attempt < retries) {
+            const waitMs = Math.min(Number(json.parameters.retry_after) * 1e3 + 300, 1e4);
+            await new Promise((r) => setTimeout(r, waitMs));
+            continue;
+          }
+          console.error(`Telegram API error [${method}]:`, json);
+        }
+        return json;
+      } catch (err2) {
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        console.error(`Telegram network error [${method}]:`, err2);
+        return { ok: false, description: err2.message };
+      }
     }
-    return json;
   }
   async sendMessage(chatId, text, options = {}) {
     const payload = {
@@ -2335,6 +2354,25 @@ var TelegramBot = class {
     };
     if (options.replyMarkup) payload.reply_markup = options.replyMarkup;
     return this.call("editMessageText", payload);
+  }
+  async editMessageReplyMarkup(chatId, messageId, replyMarkup) {
+    return this.call("editMessageReplyMarkup", {
+      chat_id: chatId,
+      message_id: messageId,
+      reply_markup: replyMarkup
+    });
+  }
+  async sendChatAction(chatId, action = "typing", options = {}) {
+    const payload = { chat_id: chatId, action };
+    if (options.messageThreadId) payload.message_thread_id = options.messageThreadId;
+    return this.call("sendChatAction", payload, 0).catch(() => ({ ok: false }));
+  }
+  async setMessageReaction(chatId, messageId, emoji = "\u26A1") {
+    return this.call("setMessageReaction", {
+      chat_id: chatId,
+      message_id: messageId,
+      reaction: [{ type: "emoji", emoji }]
+    }, 0).catch(() => ({ ok: false }));
   }
   async deleteMessage(chatId, messageId) {
     return this.call("deleteMessage", {
@@ -2363,34 +2401,83 @@ var TelegramBot = class {
     return new Uint8Array(await res.arrayBuffer());
   }
   async sendDocument(chatId, fileBytes, fileName, options = {}) {
+    for (let attempt = 0; attempt <= 2; attempt++) {
+      const form = new FormData();
+      form.append("chat_id", String(chatId));
+      if (options.messageThreadId) {
+        form.append("message_thread_id", String(options.messageThreadId));
+      }
+      if (options.caption) {
+        const safeCap = options.caption.length > 1024 ? options.caption.slice(0, 1020) + "..." : options.caption;
+        form.append("caption", safeCap);
+        form.append("parse_mode", options.parseMode || "HTML");
+      }
+      if (options.replyMarkup) {
+        form.append("reply_markup", JSON.stringify(options.replyMarkup));
+      }
+      const blob = new Blob([fileBytes], { type: "text/plain;charset=utf-8" });
+      form.append("document", blob, fileName || "configs.txt");
+      const res = await fetch(`${this.baseUrl}/sendDocument`, {
+        method: "POST",
+        body: form
+      });
+      const json = await res.json();
+      if (!json.ok && json.error_code === 429 && json.parameters?.retry_after && attempt < 2) {
+        const waitMs = Math.min(Number(json.parameters.retry_after) * 1e3 + 300, 1e4);
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+      if (!json.ok) {
+        console.error("Telegram API error [sendDocument]:", json);
+      }
+      return json;
+    }
+  }
+  async sendMediaGroup(chatId, items = [], options = {}) {
+    if (!items || items.length === 0) return { ok: false };
     const form = new FormData();
     form.append("chat_id", String(chatId));
     if (options.messageThreadId) {
       form.append("message_thread_id", String(options.messageThreadId));
     }
-    if (options.caption) {
-      form.append("caption", options.caption);
-      form.append("parse_mode", options.parseMode || "HTML");
-    }
-    if (options.replyMarkup) {
-      form.append("reply_markup", JSON.stringify(options.replyMarkup));
-    }
-    const blob = new Blob([fileBytes], { type: "text/plain;charset=utf-8" });
-    form.append("document", blob, fileName || "configs.txt");
-    const res = await fetch(`${this.baseUrl}/sendDocument`, {
-      method: "POST",
-      body: form
+    const media = items.slice(0, 10).map((it, idx) => {
+      const attachKey = `file_${idx}`;
+      const blob = new Blob([it.bytes], { type: "text/plain;charset=utf-8" });
+      form.append(attachKey, blob, it.fileName || `file_${idx}.txt`);
+      const entry = { type: "document", media: `attach://${attachKey}` };
+      if (it.caption) {
+        entry.caption = it.caption.length > 1024 ? it.caption.slice(0, 1020) + "..." : it.caption;
+        entry.parse_mode = "HTML";
+      }
+      return entry;
     });
+    form.append("media", JSON.stringify(media));
+    const res = await fetch(`${this.baseUrl}/sendMediaGroup`, { method: "POST", body: form });
     return res.json();
+  }
+  async answerInlineQuery(inlineQueryId, results = [], options = {}) {
+    return this.call("answerInlineQuery", {
+      inline_query_id: inlineQueryId,
+      results,
+      cache_time: options.cacheTime ?? 10,
+      is_personal: options.isPersonal !== false
+    });
+  }
+  async setChatMenuButton(menuButton, chatId = null) {
+    const payload = { menu_button: menuButton };
+    if (chatId) payload.chat_id = chatId;
+    return this.call("setChatMenuButton", payload);
   }
   async getMe() {
     return this.call("getMe", {});
   }
-  async setWebhook(url) {
-    return this.call("setWebhook", {
+  async setWebhook(url, secretToken = null) {
+    const payload = {
       url,
-      allowed_updates: ["message", "callback_query"]
-    });
+      allowed_updates: ["message", "callback_query", "inline_query"]
+    };
+    if (secretToken) payload.secret_token = secretToken;
+    return this.call("setWebhook", payload);
   }
   async deleteWebhook() {
     return this.call("deleteWebhook", { drop_pending_updates: false });
@@ -2703,7 +2790,7 @@ var SessionManager = class {
       }
     }
     let listFiles = [];
-    if (this.kv) {
+    if (this.kv && manifestFiles.length === 0) {
       try {
         const list = await this.kv.list({ prefix: `q:${userId}:` });
         if (list && list.keys && list.keys.length > 0) {
@@ -2854,7 +2941,8 @@ var SessionManager = class {
       accumulatedProfiles: accum.accumulatedProfiles || [],
       accumulatedXrayLinks: accum.accumulatedXrayLinks || [],
       accumulatedDnsConfigs: accum.accumulatedDnsConfigs || [],
-      accumulatedProcessedFiles: accum.accumulatedProcessedFiles || []
+      accumulatedProcessedFiles: accum.accumulatedProcessedFiles || [],
+      accumulatedExpiredCount: accum.accumulatedExpiredCount || 0
     };
   }
   async save(userId, session) {
@@ -2873,7 +2961,8 @@ var SessionManager = class {
       accumulatedProfiles: session.accumulatedProfiles || [],
       accumulatedXrayLinks: session.accumulatedXrayLinks || [],
       accumulatedDnsConfigs: session.accumulatedDnsConfigs || [],
-      accumulatedProcessedFiles: session.accumulatedProcessedFiles || []
+      accumulatedProcessedFiles: session.accumulatedProcessedFiles || [],
+      accumulatedExpiredCount: session.accumulatedExpiredCount || 0
     };
     MEM_ACCUMULATED.set(userId, accum);
     if (this.kv) {
@@ -10528,7 +10617,7 @@ function escapeHtml(str) {
 var Messages = {
   welcome: (name) => `<b>\u0628\u0647 \u0633\u0627\u0645\u0627\u0646\u0647 \u062C\u0627\u0645\u0639 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0648 \u062A\u0628\u062F\u06CC\u0644 \u0647\u0648\u0634\u0645\u0646\u062F \u06A9\u0627\u0646\u0641\u06CC\u06AF \u062E\u0648\u0634 \u0622\u0645\u062F\u06CC\u062F</b> \u26A1
  
-\u0633\u0644\u0627\u0645 ${name || "\u06A9\u0627\u0631\u0628\u0631 \u06AF\u0631\u0627\u0645\u06CC"}\u061B
+\u0633\u0644\u0627\u0645 ${escapeHtml(name || "\u06A9\u0627\u0631\u0628\u0631 \u06AF\u0631\u0627\u0645\u06CC")}\u061B
 \u0627\u06CC\u0646 \u0631\u0628\u0627\u062A \u0641\u0627\u06CC\u0644\u200C\u0647\u0627\u06CC \u0642\u0641\u0644\u200C\u0634\u062F\u0647 \u0648 \u0631\u0645\u0632\u0646\u06AF\u0627\u0631\u06CC\u200C\u0634\u062F\u0647 \u0627\u067E\u0644\u06CC\u06A9\u06CC\u0634\u0646\u200C\u0647\u0627\u06CC \u0648\u06CC\u200C\u067E\u06CC\u200C\u0627\u0646 \u0648 \u0647\u0645\u0686\u0646\u06CC\u0646 \u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627\u06CC <b>Mihomo (Clash)</b>\u060C <b>Sing-box</b> \u0648 <b>WireGuard</b> \u0631\u0627 \u0628\u0627 \u0646\u0647\u0627\u06CC\u062A \u0633\u0631\u0639\u062A \u067E\u0631\u062F\u0627\u0632\u0634 \u06A9\u0631\u062F\u0647 \u0648 \u0644\u06CC\u0646\u06A9\u200C\u0647\u0627\u06CC \u0627\u0633\u062A\u0627\u0646\u062F\u0627\u0631\u062F \u0647\u0633\u062A\u0647 <b>Xray</b> \u06CC\u0627 \u0641\u0627\u06CC\u0644 \u06A9\u0627\u0645\u0644 <b>Sing-box</b> \u0648 <b>Mihomo</b> \u0631\u0627 \u062A\u062D\u0648\u06CC\u0644 \u0645\u06CC\u200C\u062F\u0647\u062F.
  
 <b>\u0641\u0631\u0645\u062A\u200C\u0647\u0627 \u0648 \u0648\u0631\u0648\u062F\u06CC\u200C\u0647\u0627\u06CC \u062A\u062D\u062A \u067E\u0648\u0634\u0634:</b>
@@ -10827,24 +10916,25 @@ ${statsText}` : ""}
 <i>\u{1F4CC} \u0627\u0632 \u0622\u0646\u062C\u0627 \u06A9\u0647 \u0642\u0627\u0644\u0628 \u062A\u062D\u0648\u06CC\u0644 \xAB\u0644\u06CC\u0646\u06A9 \u0622\u0646\u0644\u0627\u06CC\u0646\xBB \u0627\u0646\u062A\u062E\u0627\u0628 \u0634\u062F\u0647 \u0627\u0633\u062A\u060C \u0641\u0627\u06CC\u0644\u200C\u0647\u0627\u06CC \u06A9\u0627\u0646\u0641\u06CC\u06AF \u0628\u0647 \u0645\u0646\u0638\u0648\u0631 \u062E\u0644\u0648\u062A \u0645\u0627\u0646\u062F\u0646 \u0686\u062A \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062F\u0646\u062F. \u06A9\u0644\u0627\u06CC\u0646\u062A \u0634\u0645\u0627 \u0628\u0627 \u06CC\u06A9 \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC \u0633\u0627\u0628 \u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627\u06CC \u062C\u062F\u06CC\u062F \u0631\u0627 \u062F\u0631\u06CC\u0627\u0641\u062A \u0645\u06CC\u200C\u06A9\u0646\u062F.</i>`;
   },
   subscriptionList: (subs, baseUrl, maxSubs = 3) => {
+    const maxSubsStr = maxSubs === -1 ? "\u0646\u0627\u0645\u062D\u062F\u0648\u062F" : maxSubs === 0 ? "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644" : String(maxSubs);
     if (!subs || subs.length === 0) {
       return `\u{1F4CB} <b>\u0645\u062F\u06CC\u0631\u06CC\u062A \u0644\u06CC\u0646\u06A9\u200C\u0647\u0627\u06CC \u0627\u0634\u062A\u0631\u0627\u06A9 \u0622\u0646\u0644\u0627\u06CC\u0646</b>
 
 \u0634\u0645\u0627 \u062F\u0631 \u062D\u0627\u0644 \u062D\u0627\u0636\u0631 \u0647\u06CC\u0686 \u0644\u06CC\u0646\u06A9 \u0633\u0627\u0628 \u0641\u0639\u0627\u0644\u06CC \u0646\u062F\u0627\u0631\u06CC\u062F.
 \u067E\u0633 \u0627\u0632 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0641\u0627\u06CC\u0644\u200C\u0647\u0627\u060C \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u0628\u0627 \u062F\u06A9\u0645\u0647 <b>\xAB\u{1F310} \u0633\u0627\u062E\u062A \u0644\u06CC\u0646\u06A9 \u0633\u0627\u0628 \u0622\u0646\u0644\u0627\u06CC\u0646\xBB</b> \u0644\u06CC\u0646\u06A9 \u0645\u0633\u062A\u0642\u06CC\u0645 \u0628\u0633\u0627\u0632\u06CC\u062F.
 
-\u{1F4CA} \u0633\u0647\u0645\u06CC\u0647 \u0634\u0645\u0627: <b>\u06F0 \u0627\u0632 ${maxSubs}</b> \u0633\u0627\u0628 \u0641\u0639\u0627\u0644`;
+\u{1F4CA} \u0633\u0647\u0645\u06CC\u0647 \u0634\u0645\u0627: <b>\u06F0 \u0627\u0632 ${maxSubsStr}</b> \u0633\u0627\u0628 \u0641\u0639\u0627\u0644`;
     }
-    let text = `\u{1F4CB} <b>\u0645\u062F\u06CC\u0631\u06CC\u062A \u0644\u06CC\u0646\u06A9\u200C\u0647\u0627\u06CC \u0627\u0634\u062A\u0631\u0627\u06A9 \u0645\u0646 (\u0633\u0647\u0645\u06CC\u0647: ${subs.length} \u0627\u0632 ${maxSubs})</b>
+    let text = `\u{1F4CB} <b>\u0645\u062F\u06CC\u0631\u06CC\u062A \u0644\u06CC\u0646\u06A9\u200C\u0647\u0627\u06CC \u0627\u0634\u062A\u0631\u0627\u06A9 \u0645\u0646 (\u0633\u0647\u0645\u06CC\u0647: ${subs.length} \u0627\u0632 ${maxSubsStr})</b>
 
 `;
     for (let i2 = 0; i2 < subs.length; i2++) {
       const s = subs[i2];
       const count = s.profiles ? s.profiles.length : s.stats?.total || 0;
       const remainingDays = Math.ceil(Math.max(0, (s.expiresAt || 0) - Date.now()) / (1e3 * 86400));
-      text += `${i2 + 1}. \u{1F3F7} <b>${s.name || s.slug}</b>
+      text += `${i2 + 1}. \u{1F3F7} <b>${escapeHtml(s.name || s.slug)}</b>
 `;
-      text += `   \u25AB\uFE0F \u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627: <b>${count}</b> \u0639\u062F\u062F | \u0627\u0639\u062A\u0628\u0627\u0631: <b>${remainingDays} \u0631\u0648\u0632</b>
+      text += `   \u25AB\uFE0F \u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627: <b>${count}</b> \u0639\u062F\u062F | \u0627\u0639\u062A\u0628\u0627\u0631: <b>${remainingDays > 365 ? "\u062F\u0627\u0626\u0645\u06CC \u267E" : `${remainingDays} \u0631\u0648\u0632`}</b>
 `;
       text += `   \u{1F517} <code>${baseUrl}/sub/${s.slug}</code>
 
@@ -10855,12 +10945,13 @@ ${statsText}` : ""}
   }
 };
 var Keyboards = {
-  welcomeActions: () => ({
+  welcomeActions: (baseUrl = null) => ({
     inline_keyboard: [
       [
         { text: "\u2699\uFE0F \u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u067E\u06CC\u0634\u0631\u0641\u062A\u0647", callback_data: "action_settings" },
         { text: "\u{1F310} \u0645\u062F\u06CC\u0631\u06CC\u062A \u0633\u0627\u0628\u200C\u0647\u0627", callback_data: "settings_manage_subs" }
       ],
+      ...baseUrl ? [[{ text: "\u{1F680} \u0628\u0627\u0632 \u06A9\u0631\u062F\u0646 \u0648\u0628\u200C\u0627\u067E \u062F\u06CC\u06A9\u0631\u06CC\u067E\u062A\u0648\u0631", web_app: { url: baseUrl } }]] : [],
       [
         { text: "\u{1F4D6} \u0631\u0627\u0647\u0646\u0645\u0627\u06CC \u06A9\u0627\u0631\u0628\u0631\u06CC", callback_data: "action_help" }
       ]
@@ -10869,10 +10960,10 @@ var Keyboards = {
   queueActions: (count) => ({
     inline_keyboard: [
       [
-        { text: `\u26A1 \u0634\u0631\u0648\u0639 \u067E\u0631\u062F\u0627\u0632\u0634 (${count} \u0648\u0631\u0648\u062F\u06CC)`, callback_data: "action_decrypt" }
+        { text: `\u26A1 \u0634\u0631\u0648\u0639 \u067E\u0631\u062F\u0627\u0632\u0634 (${count} \u0648\u0631\u0648\u062F\u06CC)`, callback_data: "action_decrypt", style: "success" }
       ],
       [
-        { text: "\u{1F5D1} \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u0635\u0641", callback_data: "action_clear" },
+        { text: "\u{1F5D1} \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u0635\u0641", callback_data: "action_clear", style: "danger" },
         { text: "\u2699\uFE0F \u062A\u0646\u0638\u06CC\u0645\u0627\u062A", callback_data: "action_settings" }
       ]
     ]
@@ -11043,7 +11134,7 @@ var Keyboards = {
       ]
     ]
   }),
-  settingsSelectTargetSub: (subs, currentTarget) => {
+  settingsSelectTargetSub: (subs, currentTarget, limits = { maxSubsPerUser: 3 }) => {
     const rows = [];
     for (const s of subs) {
       const isSelected = s.slug === currentTarget;
@@ -11054,7 +11145,8 @@ var Keyboards = {
         }
       ]);
     }
-    if (subs.length < 3) {
+    const canCreate = limits.maxSubsPerUser === -1 || limits.maxSubsPerUser > 0 && subs.length < limits.maxSubsPerUser;
+    if (canCreate) {
       rows.push([
         { text: "\u2795 \u0633\u0627\u062E\u062A \u0633\u0627\u0628 \u062C\u062F\u06CC\u062F \u0628\u0631\u0627\u06CC \u062A\u062D\u0648\u06CC\u0644", callback_data: "settings_create_new_sub_target" }
       ]);
@@ -11090,17 +11182,31 @@ var Keyboards = {
     ]);
     return { inline_keyboard: rows };
   },
-  subManageActions: (sub) => ({
-    inline_keyboard: [
-      [
-        { text: "\u270F\uFE0F \u062A\u063A\u06CC\u06CC\u0631 \u0646\u0627\u0645 \u0633\u0627\u0628", callback_data: `sub_rename_${sub.slug}` },
-        { text: "\u{1F5D1} \u062D\u0630\u0641 \u0627\u06CC\u0646 \u0633\u0627\u0628", callback_data: `sub_delete_${sub.slug}` }
-      ],
-      [
-        { text: "\u{1F4CB} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0644\u06CC\u0633\u062A \u0633\u0627\u0628\u200C\u0647\u0627", callback_data: "subs_list" }
-      ]
-    ]
-  }),
+  subManageActions: (sub, baseUrl = null) => {
+    const rows = [];
+    if (baseUrl) {
+      const subUrl = `${baseUrl}/sub/${sub.slug}`;
+      rows.push([
+        { text: "\u{1F4CB} \u06A9\u067E\u06CC \u0644\u06CC\u0646\u06A9 \u0647\u0648\u0634\u0645\u0646\u062F", copy_text: { text: subUrl } },
+        { text: "\u{1F431} \u06A9\u067E\u06CC \u06A9\u0644\u0634", copy_text: { text: `${subUrl}?format=clash` } }
+      ]);
+      rows.push([
+        { text: "\u{1F4E6} \u06A9\u067E\u06CC \u0633\u06CC\u0646\u06AF\u200C\u0628\u0627\u06A9\u0633", copy_text: { text: `${subUrl}?format=singbox` } },
+        { text: "\u26A1 \u06A9\u067E\u06CC Xray", copy_text: { text: `${subUrl}?format=xray` } }
+      ]);
+      rows.push([
+        { text: "\u{1F310} \u0628\u0627\u0632 \u06A9\u0631\u062F\u0646 \u0635\u0641\u062D\u0647 \u0633\u0627\u0628 (Mini App)", web_app: { url: subUrl } }
+      ]);
+    }
+    rows.push([
+      { text: "\u270F\uFE0F \u062A\u063A\u06CC\u06CC\u0631 \u0646\u0627\u0645 \u0633\u0627\u0628", callback_data: `sub_rename_${sub.slug}` },
+      { text: "\u{1F5D1} \u062D\u0630\u0641 \u0627\u06CC\u0646 \u0633\u0627\u0628", callback_data: `sub_delete_${sub.slug}`, style: "danger" }
+    ]);
+    rows.push([
+      { text: "\u{1F4CB} \u0628\u0627\u0632\u06AF\u0634\u062A \u0628\u0647 \u0644\u06CC\u0633\u062A \u0633\u0627\u0628\u200C\u0647\u0627", callback_data: "subs_list" }
+    ]);
+    return { inline_keyboard: rows };
+  },
   subSaveOptions: (existingSubs, canCreateNew) => {
     const rows = [];
     if (canCreateNew) {
@@ -11236,12 +11342,14 @@ var SubscriptionManager = class {
       return null;
     }
     if (touch) {
+      const limits = await this.getEffectiveLimits();
+      const ttlSeconds = limits.subInactivityDays <= 0 ? 86400 * 365 * 10 : limits.subInactivityDays * 86400;
       sub.lastAccessedAt = Date.now();
-      sub.expiresAt = Date.now() + this.defaultTtl * 1e3;
+      sub.expiresAt = Date.now() + ttlSeconds * 1e3;
       MEM_SUBS.set(cleanSlug, sub);
       if (this.kv) {
         try {
-          await this.kv.put(`sub:${cleanSlug}`, JSON.stringify(sub), { expirationTtl: this.defaultTtl });
+          await this.kv.put(`sub:${cleanSlug}`, JSON.stringify(sub), { expirationTtl: ttlSeconds });
         } catch (e) {
         }
       }
@@ -11384,20 +11492,22 @@ var SubscriptionManager = class {
       }
     }
     const now = Date.now();
+    const limits = await this.getEffectiveLimits();
+    const ttlSeconds = limits.subInactivityDays <= 0 ? 86400 * 365 * 10 : limits.subInactivityDays * 86400;
     const updatedSub = {
       ...existing,
       id: finalSlug,
       slug: finalSlug,
       name: finalSlug,
       updatedAt: now,
-      expiresAt: now + this.defaultTtl * 1e3,
+      expiresAt: now + ttlSeconds * 1e3,
       profiles: targetProfiles,
       stats: targetStats || { total: targetProfiles.length },
       customSlug: true
     };
     MEM_SUBS.set(finalSlug, updatedSub);
     if (this.kv) {
-      await this.kv.put(`sub:${finalSlug}`, JSON.stringify(updatedSub), { expirationTtl: this.defaultTtl });
+      await this.kv.put(`sub:${finalSlug}`, JSON.stringify(updatedSub), { expirationTtl: ttlSeconds });
     }
     if (finalSlug !== currentSlug) {
       let slugList = MEM_USER_SUBS.get(userId) || [];
@@ -11974,6 +12084,41 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     subMgr = new SubscriptionManager(sessionMgr.kv, env);
   }
   const baseUrl = env?.WORKER_URL || env?.BASE_URL || "https://config-decryptor-bot.leo-dream.workers.dev";
+  if (update.inline_query) {
+    const iq = update.inline_query;
+    const userId2 = iq.from?.id;
+    const query = (iq.query || "").trim().toLowerCase();
+    try {
+      const userSubs = userId2 ? await subMgr.getUserSubscriptions(userId2) : [];
+      const filtered = query ? userSubs.filter((s) => (s.name || s.slug || "").toLowerCase().includes(query)) : userSubs;
+      const results = filtered.slice(0, 10).map((s) => ({
+        type: "article",
+        id: `sub_${s.slug}`,
+        title: `\u{1F310} ${s.name || s.slug} (${s.profiles?.length || 0} \u06A9\u0627\u0646\u0641\u06CC\u06AF)`,
+        description: `\u0644\u06CC\u0646\u06A9 \u0647\u0648\u0634\u0645\u0646\u062F \u06F3 \u0647\u0633\u062A\u0647\u200C\u0627\u06CC: ${baseUrl}/sub/${s.slug}`,
+        input_message_content: {
+          message_text: Messages.subscriptionCreated(s, baseUrl),
+          parse_mode: "HTML",
+          disable_web_page_preview: true
+        }
+      }));
+      if (results.length === 0) {
+        results.push({
+          type: "article",
+          id: "no_subs",
+          title: "\u0647\u06CC\u0686 \u0644\u06CC\u0646\u06A9 \u0633\u0627\u0628 \u0641\u0639\u0627\u0644\u06CC \u0646\u062F\u0627\u0631\u06CC\u062F",
+          description: "\u0627\u0628\u062A\u062F\u0627 \u0641\u0627\u06CC\u0644 \u06CC\u0627 \u0644\u06CC\u0646\u06A9 \u06A9\u0627\u0646\u0641\u06CC\u06AF \u0631\u0627 \u062F\u0631 \u067E\u06CC\u0648\u06CC \u0631\u0628\u0627\u062A \u0628\u0641\u0631\u0633\u062A\u06CC\u062F \u062A\u0627 \u0633\u0627\u0628 \u0633\u0627\u062E\u062A\u0647 \u0634\u0648\u062F.",
+          input_message_content: {
+            message_text: "\u{1F310} \u0628\u0631\u0627\u06CC \u0633\u0627\u062E\u062A \u0644\u06CC\u0646\u06A9 \u0627\u0634\u062A\u0631\u0627\u06A9 \u0622\u0646\u0644\u0627\u06CC\u0646\u060C \u0627\u0628\u062A\u062F\u0627 \u0641\u0627\u06CC\u0644 \u06CC\u0627 \u0644\u06CC\u0646\u06A9 \u06A9\u0627\u0646\u0641\u06CC\u06AF \u062E\u0648\u062F \u0631\u0627 \u0628\u0647 \u0631\u0628\u0627\u062A \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646\u06CC\u062F.",
+            parse_mode: "HTML"
+          }
+        });
+      }
+      await bot.answerInlineQuery(iq.id, results, { cacheTime: 5, isPersonal: true });
+    } catch {
+    }
+    return;
+  }
   if (update.callback_query) {
     const cq = update.callback_query;
     const data = cq.data || "";
@@ -11984,6 +12129,12 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     if (data === "action_clear") {
       await sessionMgr.clearQueue(userId2);
       await sessionMgr.clearActiveQueueMsg(userId2);
+      session2.awaitingPasswordFor = null;
+      session2.awaitingDestination = false;
+      session2.awaitingSubRename = null;
+      session2.awaitingMaxConfigsCount = false;
+      session2.awaitingAdminInput = null;
+      await sessionMgr.save(userId2, session2);
       await bot.answerCallbackQuery(cq.id, { text: "\u0635\u0641 \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u0634\u062F." });
       await bot.editMessageText(chatId2, msgId, Messages.queueCleared());
       return;
@@ -12079,9 +12230,10 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     }
     if (data === "settings_pick_sub") {
       const userSubs = await subMgr.getUserSubscriptions(userId2);
+      const limits = await sessionMgr.getAdminLimits();
       await bot.answerCallbackQuery(cq.id);
       await bot.editMessageText(chatId2, msgId, Messages.selectTargetSub(session2.settings.defaultSubSlug), {
-        replyMarkup: Keyboards.settingsSelectTargetSub(userSubs, session2.settings.defaultSubSlug)
+        replyMarkup: Keyboards.settingsSelectTargetSub(userSubs, session2.settings.defaultSubSlug, limits)
       });
       return;
     }
@@ -12215,7 +12367,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       await bot.answerCallbackQuery(cq.id);
       if (sub) {
         await bot.sendMessage(chatId2, Messages.subscriptionCreated(sub, baseUrl), {
-          replyMarkup: Keyboards.subManageActions(sub)
+          replyMarkup: Keyboards.subManageActions(sub, baseUrl)
         });
       } else {
         await bot.sendMessage(chatId2, "\u26A0\uFE0F \u0633\u0627\u0628\u200C\u0627\u0633\u06A9\u0631\u06CC\u067E\u0634\u0646 \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u0645\u0646\u0642\u0636\u06CC \u0634\u062F\u0647 \u06CC\u0627 \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F.");
@@ -12223,6 +12375,10 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       return;
     }
     if (data === "admin_set_max_subs") {
+      if (!await sessionMgr.isAdmin(userId2)) {
+        await bot.answerCallbackQuery(cq.id, { text: "\u26D4 \u0634\u0645\u0627 \u0628\u0647 \u0628\u062E\u0634 \u0645\u062F\u06CC\u0631\u06CC\u062A \u062F\u0633\u062A\u0631\u0633\u06CC \u0646\u062F\u0627\u0631\u06CC\u062F.", showAlert: true });
+        return;
+      }
       session2.awaitingAdminInput = "max_subs";
       await sessionMgr.save(userId2, session2);
       await bot.answerCallbackQuery(cq.id);
@@ -12230,6 +12386,10 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       return;
     }
     if (data === "admin_set_expiry_days") {
+      if (!await sessionMgr.isAdmin(userId2)) {
+        await bot.answerCallbackQuery(cq.id, { text: "\u26D4 \u0634\u0645\u0627 \u0628\u0647 \u0628\u062E\u0634 \u0645\u062F\u06CC\u0631\u06CC\u062A \u062F\u0633\u062A\u0631\u0633\u06CC \u0646\u062F\u0627\u0631\u06CC\u062F.", showAlert: true });
+        return;
+      }
       session2.awaitingAdminInput = "expiry_days";
       await sessionMgr.save(userId2, session2);
       await bot.answerCallbackQuery(cq.id);
@@ -12237,6 +12397,10 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       return;
     }
     if (data === "admin_set_max_file_size") {
+      if (!await sessionMgr.isAdmin(userId2)) {
+        await bot.answerCallbackQuery(cq.id, { text: "\u26D4 \u0634\u0645\u0627 \u0628\u0647 \u0628\u062E\u0634 \u0645\u062F\u06CC\u0631\u06CC\u062A \u062F\u0633\u062A\u0631\u0633\u06CC \u0646\u062F\u0627\u0631\u06CC\u062F.", showAlert: true });
+        return;
+      }
       session2.awaitingAdminInput = "max_file_size";
       await sessionMgr.save(userId2, session2);
       await bot.answerCallbackQuery(cq.id);
@@ -12328,19 +12492,20 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
         return;
       }
       const userSubs = await subMgr.getUserSubscriptions(userId2);
+      const limits = await sessionMgr.getAdminLimits();
       if (userSubs.length === 0) {
         try {
           const newSub = await subMgr.createSubscription(userId2, { profiles, stats: session2.lastBatchStats });
           await bot.answerCallbackQuery(cq.id, { text: "\u0644\u06CC\u0646\u06A9 \u0633\u0627\u0628\u200C\u0627\u0633\u06A9\u0631\u06CC\u067E\u0634\u0646 \u0633\u0627\u062E\u062A\u0647 \u0634\u062F!" });
           await bot.sendMessage(chatId2, Messages.subscriptionCreated(newSub, baseUrl), {
-            replyMarkup: Keyboards.subManageActions(newSub)
+            replyMarkup: Keyboards.subManageActions(newSub, baseUrl)
           });
         } catch (e) {
           await bot.answerCallbackQuery(cq.id, { text: e.message, showAlert: true });
         }
       } else {
         await bot.answerCallbackQuery(cq.id);
-        const canCreateNew = userSubs.length < subMgr.maxUserSubs;
+        const canCreateNew = limits.maxSubsPerUser === -1 || limits.maxSubsPerUser > 0 && userSubs.length < limits.maxSubsPerUser;
         await bot.sendMessage(chatId2, `\u{1F310} <b>\u0627\u0646\u062A\u062E\u0627\u0628 \u0646\u062D\u0648\u0647 \u0630\u062E\u06CC\u0631\u0647 \u062F\u0631 \u0633\u0627\u0628\u200C\u0627\u0633\u06A9\u0631\u06CC\u067E\u0634\u0646:</b>
 \u062A\u0639\u062F\u0627\u062F \u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627\u06CC \u0627\u0633\u062A\u062E\u0631\u0627\u062C\u200C\u0634\u062F\u0647: <b>${profiles.length}</b> \u0639\u062F\u062F
 
@@ -12360,7 +12525,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
         const newSub = await subMgr.createSubscription(userId2, { profiles, stats: session2.lastBatchStats });
         await bot.answerCallbackQuery(cq.id, { text: "\u0633\u0627\u0628 \u062C\u062F\u06CC\u062F \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u0627\u06CC\u062C\u0627\u062F \u0634\u062F!" });
         await bot.sendMessage(chatId2, Messages.subscriptionCreated(newSub, baseUrl), {
-          replyMarkup: Keyboards.subManageActions(newSub)
+          replyMarkup: Keyboards.subManageActions(newSub, baseUrl)
         });
       } catch (e) {
         await bot.answerCallbackQuery(cq.id, { text: e.message, showAlert: true });
@@ -12374,7 +12539,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
         const updated = await subMgr.updateSubscription(userId2, targetSlug, { action: "overwrite", profiles, stats: session2.lastBatchStats });
         await bot.answerCallbackQuery(cq.id, { text: "\u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627 \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0634\u062F\u0646\u062F!" });
         await bot.sendMessage(chatId2, Messages.subscriptionUpdated(updated, baseUrl, "\u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646"), {
-          replyMarkup: Keyboards.subManageActions(updated)
+          replyMarkup: Keyboards.subManageActions(updated, baseUrl)
         });
       } catch (e) {
         await bot.answerCallbackQuery(cq.id, { text: e.message, showAlert: true });
@@ -12388,7 +12553,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
         const updated = await subMgr.updateSubscription(userId2, targetSlug, { action: "append", profiles, stats: session2.lastBatchStats });
         await bot.answerCallbackQuery(cq.id, { text: "\u06A9\u0627\u0646\u0641\u06CC\u06AF\u200C\u0647\u0627 \u0627\u062F\u063A\u0627\u0645 \u0634\u062F\u0646\u062F!" });
         await bot.sendMessage(chatId2, Messages.subscriptionUpdated(updated, baseUrl, "\u0627\u062F\u063A\u0627\u0645 \u0648 \u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC"), {
-          replyMarkup: Keyboards.subManageActions(updated)
+          replyMarkup: Keyboards.subManageActions(updated, baseUrl)
         });
       } catch (e) {
         await bot.answerCallbackQuery(cq.id, { text: e.message, showAlert: true });
@@ -12397,8 +12562,9 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     }
     if (data === "subs_list") {
       const userSubs = await subMgr.getUserSubscriptions(userId2);
+      const limits = await sessionMgr.getAdminLimits();
       await bot.answerCallbackQuery(cq.id);
-      await bot.editMessageText(chatId2, msgId, Messages.subscriptionList(userSubs, baseUrl), {
+      await bot.editMessageText(chatId2, msgId, Messages.subscriptionList(userSubs, baseUrl, limits.maxSubsPerUser), {
         replyMarkup: Keyboards.subsListActions(userSubs)
       });
       return;
@@ -12409,7 +12575,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       await bot.answerCallbackQuery(cq.id);
       if (sub) {
         await bot.editMessageText(chatId2, msgId, Messages.subscriptionCreated(sub, baseUrl), {
-          replyMarkup: Keyboards.subManageActions(sub)
+          replyMarkup: Keyboards.subManageActions(sub, baseUrl)
         });
       } else {
         await bot.sendMessage(chatId2, "\u26A0\uFE0F \u0633\u0627\u0628\u200C\u0627\u0633\u06A9\u0631\u06CC\u067E\u0634\u0646 \u0645\u0648\u0631\u062F \u0646\u0638\u0631 \u0645\u0646\u0642\u0636\u06CC \u0634\u062F\u0647 \u06CC\u0627 \u0648\u062C\u0648\u062F \u0646\u062F\u0627\u0631\u062F.");
@@ -12423,24 +12589,6 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       await bot.answerCallbackQuery(cq.id);
       await bot.sendMessage(chatId2, Messages.promptRenameSub(targetSlug), {
         replyMarkup: Keyboards.cancelRenameSub()
-      });
-      return;
-    }
-    if (data.startsWith("sub_delete_")) {
-      const targetSlug = data.replace("sub_delete_", "");
-      try {
-        await subMgr.deleteSubscription(userId2, targetSlug);
-        if (session2.settings.defaultSubSlug === targetSlug) {
-          session2.settings.defaultSubSlug = null;
-          await sessionMgr.updateSettings(userId2, session2.settings);
-        }
-        await bot.answerCallbackQuery(cq.id, { text: "\u0633\u0627\u0628\u200C\u0627\u0633\u06A9\u0631\u06CC\u067E\u0634\u0646 \u062D\u0630\u0641 \u0634\u062F." });
-      } catch (e) {
-        await bot.answerCallbackQuery(cq.id, { text: e.message, showAlert: true });
-      }
-      const userSubs = await subMgr.getUserSubscriptions(userId2);
-      await bot.editMessageText(chatId2, msgId, Messages.subscriptionList(userSubs, baseUrl), {
-        replyMarkup: Keyboards.subsListActions(userSubs)
       });
       return;
     }
@@ -12479,7 +12627,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       await sessionMgr.save(userId, session);
       const destTitle = session.settings.destination === "channel" ? "\u06A9\u0627\u0646\u0627\u0644" : session.settings.destination === "group" ? "\u06AF\u0631\u0648\u0647" : "\u062A\u0627\u067E\u06CC\u06A9";
       await bot.sendMessage(chatId, `\u2705 <b>\u0645\u0642\u0635\u062F \u0627\u0631\u0633\u0627\u0644 (${destTitle}) \u0628\u0627 \u0645\u0648\u0641\u0642\u06CC\u062A \u062B\u0628\u062A \u0634\u062F:</b>
-\u{1F4CD} <b>${targetTitle}</b> (\u0634\u0646\u0627\u0633\u0647: <code>${targetChatId}</code>)${threadId ? `
+\u{1F4CD} <b>${escapeHtml(targetTitle)}</b> (\u0634\u0646\u0627\u0633\u0647: <code>${escapeHtml(String(targetChatId))}</code>)${threadId ? `
 \u{1F3F7} \u062A\u0627\u067E\u06CC\u06A9: #${threadId}` : ""}
 
 <i>\u0627\u0632 \u0627\u06CC\u0646 \u067E\u0633 \u062E\u0631\u0648\u062C\u06CC\u200C\u0647\u0627\u06CC \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0628\u0647 \u0627\u06CC\u0646 \u0645\u0642\u0635\u062F \u062A\u062D\u0648\u06CC\u0644 \u062F\u0627\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.</i>`);
@@ -12606,10 +12754,10 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
 \u{1F3F7} \u0634\u0646\u0627\u0633\u0647 \u062C\u062F\u06CC\u062F: <code>${updated.slug}</code>
 \u{1F517} \u0644\u06CC\u0646\u06A9 \u0647\u0648\u0634\u0645\u0646\u062F \u062C\u062F\u06CC\u062F:
 <code>${baseUrl}/sub/${updated.slug}</code>`, {
-        replyMarkup: Keyboards.subManageActions(updated)
+        replyMarkup: Keyboards.subManageActions(updated, baseUrl)
       });
     } catch (err2) {
-      await bot.sendMessage(chatId, `\u274C \u062E\u0637\u0627 \u062F\u0631 \u062A\u063A\u06CC\u06CC\u0631 \u0646\u0627\u0645: ${err2.message}
+      await bot.sendMessage(chatId, `\u274C \u062E\u0637\u0627 \u062F\u0631 \u062A\u063A\u06CC\u06CC\u0631 \u0646\u0627\u0645: ${escapeHtml(err2.message)}
 <i>\u0644\u0637\u0641\u0627\u064B \u0646\u0627\u0645 \u062F\u06CC\u06AF\u0631\u06CC \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F:</i>`, {
         replyMarkup: Keyboards.cancelRenameSub()
       });
@@ -12632,6 +12780,11 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     return;
   }
   if (session.awaitingAdminInput && text && !text.startsWith("/")) {
+    if (!await sessionMgr.isAdmin(userId)) {
+      session.awaitingAdminInput = null;
+      await sessionMgr.save(userId, session);
+      return;
+    }
     const num = parseNumericOrUnlimitedInput(text);
     if (session.awaitingAdminInput === "max_subs") {
       if (isNaN(num) || num < -1 || num > 1e3) {
@@ -12687,6 +12840,16 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       return;
     }
   }
+  if (text.startsWith("/")) {
+    if (session.awaitingPasswordFor || session.awaitingDestination || session.awaitingSubRename || session.awaitingMaxConfigsCount || session.awaitingAdminInput) {
+      session.awaitingPasswordFor = null;
+      session.awaitingDestination = false;
+      session.awaitingSubRename = null;
+      session.awaitingMaxConfigsCount = false;
+      session.awaitingAdminInput = null;
+      await sessionMgr.save(userId, session);
+    }
+  }
   if (text === "/admin") {
     const isAdmin = await sessionMgr.isAdmin(userId);
     if (!isAdmin) {
@@ -12703,7 +12866,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
   if (text === "/start") {
     await sessionMgr.clearActiveQueueMsg(userId);
     await bot.sendMessage(chatId, Messages.welcome(msg.from?.first_name), {
-      replyMarkup: Keyboards.welcomeActions()
+      replyMarkup: Keyboards.welcomeActions(baseUrl)
     });
     return;
   }
@@ -12735,7 +12898,8 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
   }
   if (text === "/subs") {
     const userSubs = await subMgr.getUserSubscriptions(userId);
-    await bot.sendMessage(chatId, Messages.subscriptionList(userSubs, baseUrl), {
+    const limits = await sessionMgr.getAdminLimits();
+    await bot.sendMessage(chatId, Messages.subscriptionList(userSubs, baseUrl, limits.maxSubsPerUser), {
       replyMarkup: Keyboards.subsListActions(userSubs)
     });
     return;
@@ -12764,6 +12928,12 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     ".inpv"
   ]);
   async function updateQueueNotification(queueLen, label) {
+    if (msg.message_id) {
+      bot.setMessageReaction?.(chatId, msg.message_id, "\u26A1")?.catch?.(() => {
+      });
+    }
+    bot.sendChatAction?.(chatId, "typing")?.catch?.(() => {
+    });
     const burstToken = `${Date.now()}_${Math.floor(Math.random() * 1e5)}`;
     await sessionMgr.setQueueBurstToken(userId, burstToken);
     await new Promise((r) => setTimeout(r, 1100));
@@ -12816,7 +12986,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     const ext = lowerName.includes(".") ? "." + lowerName.split(".").pop() : "";
     if (!SUPPORTED_EXTS.has(ext)) {
       await sessionMgr.addUnsupportedFile(userId, fileName, `\u067E\u0633\u0648\u0646\u062F ${ext || "\u0628\u062F\u0648\u0646 \u067E\u0633\u0648\u0646\u062F"} \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u062F`);
-      await bot.sendMessage(chatId, `\u26A0\uFE0F <b>\u0641\u0627\u06CC\u0644 \xAB${fileName}\xBB \u0628\u0647 \u062F\u0644\u06CC\u0644 \u062F\u0627\u0634\u062A\u0646 \u0641\u0631\u0645\u062A \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC\u200C\u0646\u0634\u062F\u0647 \u062F\u0631 \u0635\u0641 \u0642\u0631\u0627\u0631 \u0646\u06AF\u0631\u0641\u062A.</b>
+      await bot.sendMessage(chatId, `\u26A0\uFE0F <b>\u0641\u0627\u06CC\u0644 \xAB${escapeHtml(fileName)}\xBB \u0628\u0647 \u062F\u0644\u06CC\u0644 \u062F\u0627\u0634\u062A\u0646 \u0641\u0631\u0645\u062A \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC\u200C\u0646\u0634\u062F\u0647 \u062F\u0631 \u0635\u0641 \u0642\u0631\u0627\u0631 \u0646\u06AF\u0631\u0641\u062A.</b>
 <i>\u0641\u0631\u0645\u062A\u200C\u0647\u0627\u06CC \u0645\u062C\u0627\u0632: npvt, npvs, inpv, ehi, dark, nm, hat, hc, ssc, slip, bpf, ovpn, yaml, yml, json, txt, conf, sub, list, zip</i>`);
       return;
     }
@@ -12827,7 +12997,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       if ((doc.file_size || 0) > maxBytes) {
         const fileSizeMB = ((doc.file_size || 0) / (1024 * 1024)).toFixed(2);
         await sessionMgr.addUnsupportedFile(userId, fileName, `\u062D\u062C\u0645 \u0641\u0627\u06CC\u0644 (${fileSizeMB}MB) \u0628\u06CC\u0634 \u0627\u0632 \u0633\u0642\u0641 \u0645\u062C\u0627\u0632 (${maxFileMB}MB) \u0627\u0633\u062A`);
-        await bot.sendMessage(chatId, `\u26A0\uFE0F <b>\u0641\u0627\u06CC\u0644 \xAB${fileName}\xBB \u0628\u0647 \u062F\u0644\u06CC\u0644 \u062D\u062C\u0645 \u0628\u06CC\u0634 \u0627\u0632 \u062D\u062F \u0645\u062C\u0627\u0632 \u062F\u0631 \u0635\u0641 \u0642\u0631\u0627\u0631 \u0646\u06AF\u0631\u0641\u062A.</b>
+        await bot.sendMessage(chatId, `\u26A0\uFE0F <b>\u0641\u0627\u06CC\u0644 \xAB${escapeHtml(fileName)}\xBB \u0628\u0647 \u062F\u0644\u06CC\u0644 \u062D\u062C\u0645 \u0628\u06CC\u0634 \u0627\u0632 \u062D\u062F \u0645\u062C\u0627\u0632 \u062F\u0631 \u0635\u0641 \u0642\u0631\u0627\u0631 \u0646\u06AF\u0631\u0641\u062A.</b>
 
 \u{1F4CA} \u062D\u062C\u0645 \u0641\u0627\u06CC\u0644 \u0627\u0631\u0633\u0627\u0644\u06CC: <b>${fileSizeMB} \u0645\u06AF\u0627\u0628\u0627\u06CC\u062A</b>
 \u26D4 \u062D\u062F\u0627\u06A9\u062B\u0631 \u0633\u0642\u0641 \u0645\u062C\u0627\u0632 \u062A\u0639\u06CC\u06CC\u0646\u200C\u0634\u062F\u0647 \u062A\u0648\u0633\u0637 \u0627\u062F\u0645\u06CC\u0646: <b>${maxFileMB} \u0645\u06AF\u0627\u0628\u0627\u06CC\u062A</b>
@@ -12906,12 +13076,14 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
     return;
   }
   await sessionMgr.clearActiveQueueMsg(userId);
+  bot.sendChatAction?.(chatId, "upload_document")?.catch?.(() => {
+  });
   const progRes = await bot.sendMessage(chatId, Messages.decrypting(queue.length));
   const progressMsgId = progRes?.ok ? progRes.result?.message_id : null;
   const allProfiles = [];
   const allXrayLinks = [];
   const allDnsConfigs = [];
-  let expiredCount2 = 0;
+  let expiredCount = 0;
   const processedFiles = [];
   const batchErrors = [];
   const passwordRequiredItems = [];
@@ -12925,6 +13097,7 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
     const dynamicChunkSize = isLightweight ? 10 : 4;
     const nextChunk = remainingQueue.slice(0, dynamicChunkSize);
     const chunkSubrequests = nextChunk.reduce((acc, it) => {
+      if (it.isRawText && /^https?:\/\//i.test(it.rawText || "")) return acc + 3;
       return acc + (it.isRawText || it.isBase64 ? 0 : 2);
     }, 0);
     if (subrequestsUsed + chunkSubrequests > MAX_SUBREQUEST_SAFETY && processedItemsList.length > 0) {
@@ -13025,7 +13198,7 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
       const decResult = res.decResult;
       const exp = checkExpiration(decResult);
       if (session.settings.ignoreExpired && exp.isExpired) {
-        expiredCount2++;
+        expiredCount++;
         continue;
       }
       const rawProfiles = decResult.profiles || (Array.isArray(decResult.parsed) ? decResult.parsed : decResult.parsed?.configs || []);
@@ -13051,6 +13224,7 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
     session.accumulatedXrayLinks = [...session.accumulatedXrayLinks || [], ...allXrayLinks];
     session.accumulatedDnsConfigs = [...session.accumulatedDnsConfigs || [], ...allDnsConfigs];
     session.accumulatedProcessedFiles = [...session.accumulatedProcessedFiles || [], ...processedFiles];
+    session.accumulatedExpiredCount = (session.accumulatedExpiredCount || 0) + expiredCount;
     await sessionMgr.save(userId, session);
     if (progressMsgId) {
       try {
@@ -13069,11 +13243,13 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
     allDnsConfigs.unshift(...session.accumulatedDnsConfigs);
     processedFiles.unshift(...session.accumulatedProcessedFiles);
   }
+  expiredCount += session.accumulatedExpiredCount || 0;
   session.queue = [];
   session.accumulatedProfiles = [];
   session.accumulatedXrayLinks = [];
   session.accumulatedDnsConfigs = [];
   session.accumulatedProcessedFiles = [];
+  session.accumulatedExpiredCount = 0;
   await sessionMgr.save(userId, session);
   const hasSuccessfulConfigs = allProfiles.length > 0 || allXrayLinks.length > 0 || allDnsConfigs.length > 0;
   if (progressMsgId) {
@@ -13095,15 +13271,15 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
     if (session.settings.targetChatId) targetChatId = session.settings.targetChatId;
     if (session.settings.messageThreadId) targetThreadId = session.settings.messageThreadId;
   }
-  if (expiredCount2 > 0) {
-    await bot.sendMessage(targetChatId, Messages.expiredFiltered(expiredCount2), {
+  if (expiredCount > 0) {
+    await bot.sendMessage(targetChatId, Messages.expiredFiltered(expiredCount), {
       messageThreadId: targetThreadId
     });
   }
   if (hasSuccessfulConfigs) {
     const format = session.settings.outputFormat || "xray";
     try {
-      const deliveryOpts = { ...session.settings, expiredCount: expiredCount2 };
+      const deliveryOpts = { ...session.settings, expiredCount };
       if (session.settings.mergeOutput) {
         await deliverResultBatch(targetChatId, targetThreadId, allProfiles, allXrayLinks, allDnsConfigs, format, session.settings.outputMode, "Decrypted_All", bot, deliveryOpts, userId, sessionMgr);
       } else {
@@ -13139,9 +13315,10 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
 
 `;
     for (const be of batchErrors) {
-      errSummary += `\u2022 <b>${be.fileName}:</b> ${be.error}
+      errSummary += `\u2022 <b>${escapeHtml(be.fileName)}:</b> ${escapeHtml(be.error)}
 `;
     }
+    if (errSummary.length > 3900) errSummary = errSummary.slice(0, 3890) + "\n...";
     await bot.sendMessage(chatId, errSummary);
   }
   const unsupported = await sessionMgr.getUnsupportedFiles(userId);
@@ -13150,9 +13327,10 @@ async function executeBatchDecryption(userId, chatId, bot, sessionMgr) {
 \u0627\u0632 \u0641\u0631\u0645\u062A \u0641\u0627\u06CC\u0644\u200C\u0647\u0627\u06CC \u0632\u06CC\u0631 \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u062F \u0648 \u0646\u0627\u062F\u06CC\u062F\u0647 \u06AF\u0631\u0641\u062A\u0647 \u0634\u062F\u0646\u062F:
 `;
     for (const uf of unsupported) {
-      unsuppSummary += `\u2022 <code>${uf.fileName}</code> (${uf.reason})
+      unsuppSummary += `\u2022 <code>${escapeHtml(uf.fileName)}</code> (${escapeHtml(uf.reason)})
 `;
     }
+    if (unsuppSummary.length > 3900) unsuppSummary = unsuppSummary.slice(0, 3890) + "\n...";
     await bot.sendMessage(chatId, unsuppSummary);
     await sessionMgr.clearUnsupportedFiles(userId);
   }
@@ -13163,10 +13341,12 @@ async function deliverAccumulatedBatch(userId, chatId, bot, sessionMgr) {
   const allXrayLinks = session.accumulatedXrayLinks || [];
   const allDnsConfigs = session.accumulatedDnsConfigs || [];
   const processedFiles = session.accumulatedProcessedFiles || [];
+  const expiredCount = session.accumulatedExpiredCount || 0;
   session.accumulatedProfiles = [];
   session.accumulatedXrayLinks = [];
   session.accumulatedDnsConfigs = [];
   session.accumulatedProcessedFiles = [];
+  session.accumulatedExpiredCount = 0;
   await sessionMgr.save(userId, session);
   let targetChatId = chatId;
   let targetThreadId = null;
@@ -13327,8 +13507,8 @@ ${dc.summary}`);
     const protoLines = Object.entries(s.protoCounts || {}).sort((a, b) => b[1] - a[1]).map(([pr, cnt]) => `  \u2022 \u067E\u0631\u0648\u062A\u06A9\u0644 ${pr}: <b>${cnt}</b> \u0639\u062F\u062F`);
     if (protoLines.length > 0) {
       text += `
-\u{1F3F7} <b>\u062A\u0641\u06A9\u06CC\u06A9 \u067E\u0631\u0648\u062A\u06A9\u0644\u200C\u0647\u0627\u06CC \u0641\u0639\u0627\u0644:</b>
-` + protoLines.join("\n");
+<blockquote expandable>\u{1F3F7} <b>\u062A\u0641\u06A9\u06CC\u06A9 \u067E\u0631\u0648\u062A\u06A9\u0644\u200C\u0647\u0627\u06CC \u0641\u0639\u0627\u0644:</b>
+` + protoLines.join("\n") + `</blockquote>`;
     }
     return text.trimEnd();
   }
@@ -13394,7 +13574,7 @@ ${dc.summary}`);
       const deliveryMsg = Messages.subDirectDelivered(updatedSub, baseUrl, action, cleanProfiles.length, statsText);
       await bot.sendMessage(chatId, deliveryMsg, {
         messageThreadId: threadId,
-        replyMarkup: Keyboards.subManageActions(updatedSub)
+        replyMarkup: Keyboards.subManageActions(updatedSub, baseUrl)
       });
       if (format === "singbox") {
         const openvpnProfiles2 = cleanProfiles.filter((p) => (p.protocol || p.type || "").toLowerCase() === "openvpn");
@@ -13537,8 +13717,8 @@ ${dc.summary}`);
 `;
     for (const item of cleanXrayLinks) {
       if (item.link) {
-        messageText += `\u25AB\uFE0F <b>${item.name}</b> (${item.protocol.toUpperCase()}):
-<pre><code>${item.link}</code></pre>
+        messageText += `\u25AB\uFE0F <b>${escapeHtml(item.name)}</b> (${escapeHtml(item.protocol.toUpperCase())}):
+<pre><code>${escapeHtml(item.link)}</code></pre>
 
 `;
       }
@@ -14815,6 +14995,12 @@ function getDiagHtml(diag) {
 }
 
 // src/index.js
+var MEM_PROCESSED_UPDATES = /* @__PURE__ */ new Set();
+function deriveWebhookSecret(token, env = {}) {
+  if (env?.WEBHOOK_SECRET) return String(env.WEBHOOK_SECRET);
+  if (!token) return "";
+  return crypto6.createHash("sha256").update(`${token}:cf_decryptor_wh`).digest("hex").slice(0, 32);
+}
 var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -15071,7 +15257,16 @@ var index_default = {
         const action = url.searchParams.get("action") || "setWebhook";
         let result = null;
         if (action === "setWebhook") {
-          result = await bot.setWebhook(`${url.origin}/webhook`);
+          const whSecret = deriveWebhookSecret(token, env);
+          result = await bot.setWebhook(`${url.origin}/webhook`, whSecret);
+          try {
+            await bot.setChatMenuButton({
+              type: "web_app",
+              text: "\u{1F310} \u0648\u0628\u200C\u0633\u0627\u06CC\u062A \u062F\u06CC\u06A9\u0631\u06CC\u067E\u062A\u0648\u0631",
+              web_app: { url: url.origin }
+            });
+          } catch {
+          }
         } else if (action === "deleteWebhook") {
           result = await bot.deleteWebhook();
         } else if (action === "setCommands") {
@@ -15160,12 +15355,36 @@ var index_default = {
       if (!token || token.includes("YOUR_TELEGRAM")) {
         return new Response("BOT_TOKEN not configured", { status: 500 });
       }
+      const expectedSecret = deriveWebhookSecret(token, env);
+      const headerSecret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+      if (expectedSecret && headerSecret !== expectedSecret) {
+        return new Response("Unauthorized", { status: 403 });
+      }
       const bot = new TelegramBot(token);
       const kv = env.BOT_KV || env.CONFIG_STORE || env.CLASH_SUBSCRIBE || env.KV || env.SETTINGS_KV || null;
       const sessionMgr = new SessionManager(kv, env);
       const subMgr = new SubscriptionManager(kv, env);
       try {
         const update = await request.json();
+        if (update && update.update_id !== void 0) {
+          const updKey = `upd:${update.update_id}`;
+          if (MEM_PROCESSED_UPDATES.has(updKey)) {
+            return new Response("OK");
+          }
+          MEM_PROCESSED_UPDATES.add(updKey);
+          if (MEM_PROCESSED_UPDATES.size > 500) {
+            const first = MEM_PROCESSED_UPDATES.values().next().value;
+            MEM_PROCESSED_UPDATES.delete(first);
+          }
+          if (kv) {
+            try {
+              const seen = await kv.get(updKey);
+              if (seen) return new Response("OK");
+              await kv.put(updKey, "1", { expirationTtl: 120 });
+            } catch {
+            }
+          }
+        }
         if (ctx && typeof ctx.waitUntil === "function") {
           ctx.waitUntil(handleUpdate(update, bot, sessionMgr, env, subMgr));
         } else {
@@ -15181,7 +15400,8 @@ var index_default = {
   }
 };
 export {
-  index_default as default
+  index_default as default,
+  deriveWebhookSecret
 };
 /*! Bundled license information:
 

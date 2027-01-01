@@ -31,7 +31,7 @@ const PRESETS = [
     "id": "cf_decryptor_bot",
     "name": "CF Decryptor Bot 🔓",
     "summary": "رمزگشایی انواع کانفیگ‌های قفل‌شده و تبدیل به ۳ هسته میهومو (کلش)، سینگ‌باکس و ایکس‌ری با ساخت فایل و لینک اشتراک آنلاین.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/main/worker/cf_decryptor_bot",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/config-decryptor-bot/worker.js",
     "pathSuffix": "/setup",
     "kvBindings": [
       "BOT_KV"
@@ -63,6 +63,12 @@ const PRESETS = [
         "defaultValue": "true",
         "autoGenType": "static",
         "description": "فیلتر خودکار کانفیگهای منقضیشده (true / false)"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی اختیاری برای وب‌هوک تلگرام"
       }
     ],
     "features": [
@@ -86,7 +92,7 @@ const PRESETS = [
     "id": "iptv_player",
     "name": "IPTV Player 📺",
     "summary": "پخش‌کننده آنلاین شبکه‌های تلویزیونی در مرورگر با پشتیبانی از چند کیفیت، صوت، زیرنویس و ترجمه هوش مصنوعی.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/refs/heads/main/worker/iptv_player.txt",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/iptv-pro-player/worker.js",
     "pathSuffix": "/",
     "kvBindings": [],
     "vars": [],
@@ -104,13 +110,16 @@ const PRESETS = [
     },
     "description": "یک رابط کاربری وب در مرورگر برای مشاهده شبکه‌های تلویزیونی استریم آنلاین با پشتیبانی از صداها و زیرنویس‌های مختلف و قابلیت ترجمه زیرنویس با هوش مصنوعی.",
     "category": "clashfa",
-    "platform": "worker"
+    "platform": "worker",
+    "aiBindings": [
+      "AI"
+    ]
   },
   {
     "id": "faceless-bot",
     "name": "Faceless Chat Bot 🎭",
     "summary": "ربات پیام ناشناس تلگرام با امنیت بالا، بدون جوین اجباری و بدون تبلیغات مزاحم.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/main/worker/faceless_chat_bot",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/faceless-chat-bot/worker.js",
     "pathSuffix": "/setup",
     "kvBindings": [],
     "d1Bindings": [
@@ -185,7 +194,7 @@ const PRESETS = [
     "id": "clashfa_cf_deployer_bot",
     "name": "Cloudflare Deployer Bot ⚡",
     "summary": "ربات تلگرام و پنل وب برای استقرار خودکار و مدیریت قالب‌ها و اسکریپت‌های کلادفلر.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/main/worker/ClashFa_Cf_Deployer_Bot",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/clashfa-cf-deployer-bot/worker.js",
     "pathSuffix": "/setup",
     "kvBindings": [
       "BOT_KV"
@@ -218,10 +227,18 @@ const PRESETS = [
     "id": "clashfa_mirror",
     "name": "ClashFa Mirror Pro 🪞",
     "summary": "شتاب‌دهنده دانلود از گیت‌هاب با تفکیک سیستم‌عامل، میرور کامل سایت‌ها و بازنویسی پرووایدرهای کلش.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/main/worker/ClashFa_Mirror_Pro.txt",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/clashfa-mirror-pro/worker.js",
     "pathSuffix": "/",
     "kvBindings": [],
-    "vars": [],
+    "vars": [
+      {
+        "name": "GITHUB_TOKEN",
+        "required": false,
+        "defaultValue": "",
+        "autoGenType": "static",
+        "description": "توکن اختیاری گیت‌هاب برای افزایش محدودیت درخواست"
+      }
+    ],
     "features": [
       "دانلود آسان برنامه‌ها از Releases گیت‌هاب با تفکیک خودکار بر اساس سیستم‌عامل و نوع پردازنده",
       "میرور مستقیم انواع فایل‌ها و سایت‌ها (پشتیبانی از گیت‌هاب، گیت‌لب، HuggingFace و دستور git clone)",
@@ -279,7 +296,7 @@ const PRESETS = [
     "id": "mihomo_converter",
     "name": "Mihomo Converter 🔄",
     "summary": "مبدل کانفیگ‌های متفرقه به فایل سابسکریپشن استاندارد نرم‌افزار کلش (Mihomo).",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/refs/heads/main/worker/great_mihomo_converter",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/great-mihomo-converter/worker.js",
     "pathSuffix": "",
     "kvBindings": [],
     "vars": [],
@@ -303,7 +320,7 @@ const PRESETS = [
     "id": "iran_proxy",
     "name": "Iran Proxy 🇮🇷",
     "summary": "تجمیع‌کننده پروکسی‌های دارای موقعیت مکانی ایران از منابع متنی عمومی آنلاین.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/main/worker/iran_proxy.txt",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/iran-proxy-collector/worker.js",
     "pathSuffix": "/",
     "kvBindings": [],
     "vars": [],
@@ -327,7 +344,7 @@ const PRESETS = [
     "id": "telegram_shipper_bot",
     "name": "Telegram Shipper Bot 💘",
     "summary": "ربات هوشمند انتخاب زوج و جفت‌چین اعضا در گروه‌های تلگرام با الگوریتم محاسبه سازگاری و دیتابیس D1.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/refs/heads/main/worker/telegram_shipper_bot",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/telegram-shipper-bot/worker.js",
     "pathSuffix": "/set_webhook",
     "kvBindings": [],
     "d1Bindings": [
@@ -345,6 +362,12 @@ const PRESETS = [
         "required": true,
         "autoGenType": "d1_auto",
         "description": "دیتابیس ابری D1 برای ذخیره کاربران، گروه‌ها، زوج‌های روزانه و شهرهای ایران (DB)"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی اختیاری برای محافظت از وب‌هوک تلگرام"
       }
     ],
     "features": [
@@ -362,6 +385,229 @@ const PRESETS = [
       "defaultPass": "توکن ربات"
     },
     "description": "این ورکر یک ربات تفریحی و تعاملی برای گروه‌های تلگرامی است که اعضای گروه را به صورت روزانه با یکدیگر جفت (شیپ) می‌کند. ربات با استفاده از دیتابیس ابری D1، اطلاعات پروفایل اعضا (سن، هدف آشنایی، سبک شخصیتی و موقعیت جغرافیایی تمام شهرهای ایران) را نگهداری کرده و با محاسبه فاصله مکانی و معیارهای سازگاری، جفت‌های روز را معرفی می‌کند.",
+    "category": "clashfa",
+    "platform": "worker"
+  },
+  {
+    "id": "just_one_game_bot",
+    "name": "Just One Game Bot 🎲",
+    "summary": "ربات بازی تیمی و دورهمی «یک کلمه» با ۹۶۰ کلمه فارسی، حالت مخفی گروهی، پیوی، اینلاین و حریف‌یابی آنلاین.",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/just-one-game-bot/worker.js",
+    "pathSuffix": "/setup",
+    "kvBindings": [
+      "BOT_KV"
+    ],
+    "d1Bindings": [
+      "BOT_DB"
+    ],
+    "vars": [
+      {
+        "name": "BOT_TOKEN",
+        "required": true,
+        "autoGenType": "alphanumeric",
+        "description": "توکن ربات تلگرام از BotFather"
+      },
+      {
+        "name": "ADMIN_ID",
+        "required": false,
+        "autoGenType": "static",
+        "defaultValue": "",
+        "description": "آیدی عددی ادمین (اختیاری)"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی وب‌هوک تلگرام"
+      }
+    ],
+    "features": [
+      "بازی تیمی و دورهمی «یک کلمه» با بیش از ۹۶۰ کلمه فارسی در دسته‌های مختلف",
+      "پشتیبانی از بازی در گروه، پیوی، حالت اینلاین و حریف‌یابی آنلاین",
+      "ساخت خودکار جداول دیتابیس D1 (BOT_DB) و راه‌اندازی سریع با /setup"
+    ],
+    "useCase": "سرگرمی و بازی گروهی فارسی در تلگرام بدون نیاز به سرور.",
+    "panelInfo": {
+      "path": "/setup",
+      "defaultUser": "-",
+      "defaultPass": "-"
+    },
+    "description": "ربات بازی گروهی «یک کلمه» (Just One) با دیتابیس D1 و KV و راه‌اندازی خودکار وب‌هوک.",
+    "category": "clashfa",
+    "platform": "worker"
+  },
+  {
+    "id": "kelex_ai_bot",
+    "name": "Kelex AI Bot 🧠",
+    "summary": "ربات هوشمند تلگرام با مترجم ۱۰۰ زبان، ابزارهای زنده (آب‌وهوا، ارز، ویکی‌پدیا) و تبدیل ویس و موزیک به متن.",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/kelex-ai-bot/worker.js",
+    "pathSuffix": "/setup",
+    "kvBindings": [],
+    "d1Bindings": [
+      "DB"
+    ],
+    "aiBindings": [
+      "AI"
+    ],
+    "vars": [
+      {
+        "name": "TELEGRAM_BOT_TOKEN",
+        "required": true,
+        "autoGenType": "alphanumeric",
+        "description": "توکن ربات تلگرام از BotFather"
+      },
+      {
+        "name": "OWNER_ID",
+        "required": false,
+        "autoGenType": "static",
+        "defaultValue": "",
+        "description": "آیدی عددی مالک ربات (اختیاری)"
+      },
+      {
+        "name": "ENCRYPTION_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید رمزنگاری خودکار برای ذخیره امن کلیدها"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی وب‌هوک تلگرام"
+      },
+      {
+        "name": "OWNER_GEMINI_KEY",
+        "required": false,
+        "autoGenType": "static",
+        "defaultValue": "",
+        "description": "کلید Gemini API (اختیاری)"
+      },
+      {
+        "name": "OWNER_OPENROUTER_KEY",
+        "required": false,
+        "autoGenType": "static",
+        "defaultValue": "",
+        "description": "کلید OpenRouter API (اختیاری)"
+      }
+    ],
+    "features": [
+      "چت هوشمند و مترجم ۱۰۰ زبان با ابزارهای زنده (آب‌وهوا، ارز و ویکی‌پدیا)",
+      "تبدیل ویس و موزیک به متن (آنلاین و آفلاین) با مینی‌اپ TinyASR",
+      "اتصال خودکار دیتابیس D1 (DB)، هوش مصنوعی Workers AI (AI) و راه‌اندازی خودکار با /setup"
+    ],
+    "useCase": "دستیار هوش مصنوعی کامل در تلگرام روی اکانت رایگان کلادفلر.",
+    "panelInfo": {
+      "path": "/setup",
+      "defaultUser": "-",
+      "defaultPass": "-"
+    },
+    "description": "ربات هوش مصنوعی Kelex با مسیر /setup خودکار که جدول‌های دیتابیس D1 و وب‌هوک تلگرام را تنظیم می‌کند.",
+    "category": "clashfa",
+    "platform": "worker"
+  },
+  {
+    "id": "tg_rich_studio",
+    "name": "Telegram Rich Studio ✨",
+    "summary": "استودیوی بصری وب و مینی‌اپ تلگرام برای ساخت، هوش مصنوعی، زمان‌بندی و ویرایش پست‌های حرفه‌ای تلگرام.",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/tg-rich-studio/worker.js",
+    "pathSuffix": "/setup",
+    "kvBindings": [
+      "FILES"
+    ],
+    "d1Bindings": [
+      "DB"
+    ],
+    "vars": [
+      {
+        "name": "BOT_TOKEN",
+        "required": true,
+        "autoGenType": "alphanumeric",
+        "description": "توکن ربات تلگرام از BotFather"
+      },
+      {
+        "name": "ADMIN_KEY",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "رمز عبور پنل مدیریت استودیو"
+      },
+      {
+        "name": "AGENT_API_KEY",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید API اختیاری برای اتصال دستیار"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی وب‌هوک تلگرام"
+      }
+    ],
+    "features": [
+      "ساخت و ویرایش پست‌های حرفه‌ای و پیام‌های غنی تلگرام در پنل وب و مینی‌اپ",
+      "استفاده از KV رایگان (FILES) و دیتابیس D1 (DB) بدون نیاز به R2 یا کارت بانکی",
+      "پشتیبانی از /setup خودکار، زمان‌بندی ارسال پست و قالب‌های آماده"
+    ],
+    "useCase": "مدیریت و تولید حرفه‌ای پست‌های کانال و گروه تلگرام با ظاهر بصری.",
+    "panelInfo": {
+      "path": "/setup",
+      "defaultUser": "admin",
+      "defaultPass": "ADMIN_KEY"
+    },
+    "description": "استودیوی بصری ساخت پست‌های غنی تلگرام با دیتابیس D1 و KV و راه‌اندازی خودکار با /setup.",
+    "category": "clashfa",
+    "platform": "worker"
+  },
+  {
+    "id": "chainsaz_bot",
+    "name": "ChainSaz Bot 🔗",
+    "summary": "ربات زنجیره‌ساز کانفیگ فیلترشکن با ۱۸ پروتکل و خروجی آماده برای FlClash، MahsaNG، Hiddify، Throne و v2rayNG.",
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/chainsaz-bot/worker.js",
+    "pathSuffix": "/setup",
+    "kvBindings": [],
+    "d1Bindings": [],
+    "durableObjects": [
+      {
+        "name": "USER_STATE_DO",
+        "class_name": "UserStateDO"
+      },
+      {
+        "name": "SUBS_DO",
+        "class_name": "SubsDO"
+      }
+    ],
+    "vars": [
+      {
+        "name": "BOT_TOKEN",
+        "required": true,
+        "autoGenType": "alphanumeric",
+        "description": "توکن ربات تلگرام از BotFather"
+      },
+      {
+        "name": "SETUP_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی اجرای مسیر /setup"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی وب‌هوک تلگرام"
+      }
+    ],
+    "features": [
+      "کاملاً رایگان بدون نیاز به KV یا D1 با استفاده از SQLite Durable Objects",
+      "پشتیبانی از ۱۸ پروتکل و تمام خروجی‌های WarpScout و Masque-Generator",
+      "ساخت لینک ساب و زنجیره آماده برای FlClash، MahsaNG، Hiddify، Throne، Exclave و PattNG"
+    ],
+    "useCase": "زنجیره‌سازی و ترکیب حرفه‌ای کانفیگ‌های وی‌پی‌ان در تلگرام.",
+    "panelInfo": {
+      "path": "/setup",
+      "defaultUser": "-",
+      "defaultPass": "SETUP_SECRET"
+    },
+    "description": "ربات زنجیره‌ساز کانفیگ (ChainSazBot v2.0.0) با ذخیره‌سازی SQLite Durable Objects و راه‌اندازی خودکار وب‌هوک.",
     "category": "clashfa",
     "platform": "worker"
   },
@@ -1480,11 +1726,34 @@ async function deployWorkerScript(token, accountId, scriptName, code, bindings =
   const isModule = isESModule(code);
   const formData = new FormData();
   
+  const finalBindings = [...bindings];
+  if (preset && Array.isArray(preset.aiBindings)) {
+    for (const aiName of preset.aiBindings) {
+      if (!finalBindings.some(b => b.name === aiName)) {
+        finalBindings.push({ name: aiName, type: "ai" });
+      }
+    }
+  }
   const metadata = {
     compatibility_date: (typeof COMPATIBILITY_DATE !== "undefined" ? COMPATIBILITY_DATE : DEFAULT_COMPATIBILITY_DATE),
     compatibility_flags: ["nodejs_compat"],
-    bindings: bindings
+    bindings: finalBindings
   };
+  if (preset && Array.isArray(preset.durableObjects) && preset.durableObjects.length > 0) {
+    for (const doItem of preset.durableObjects) {
+      if (!finalBindings.some(b => b.name === doItem.name)) {
+        finalBindings.push({
+          type: "durable_object_namespace",
+          name: doItem.name,
+          class_name: doItem.class_name
+        });
+      }
+    }
+    metadata.migrations = {
+      new_sqlite_classes: preset.durableObjects.map(d => d.class_name),
+      new_tag: "v1"
+    };
+  }
 
   if (isModule) {
     metadata.main_module = "worker.js";
@@ -4193,6 +4462,23 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
           `👉 <code>${rawBaseUrl}/set_webhook</code>
 `;
       }
+    } else if (activePreset && (activePreset.id === "just_one_game_bot" || activePreset.id === "kelex_ai_bot" || activePreset.id === "tg_rich_studio" || activePreset.id === "chainsaz_bot")) {
+      await updateProgress(`⏳ در حال راه‌اندازی خودکار ${escapeHTML(activePreset.name)} (/setup)...`);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        let setupUrl = `${rawBaseUrl}/setup`;
+        if (activePreset.id === "kelex_ai_bot" && finalVars.WEBHOOK_SECRET) {
+          setupUrl += `?secret=${encodeURIComponent(finalVars.WEBHOOK_SECRET)}`;
+        } else if (activePreset.id === "chainsaz_bot" && finalVars.SETUP_SECRET) {
+          setupUrl += `?key=${encodeURIComponent(finalVars.SETUP_SECRET)}`;
+        }
+        const setupRes = await fetchWithTimeout(setupUrl, {}, 12000).catch(() => null);
+        const setupOk = setupRes && setupRes.ok;
+        postDeployNotice = `\n\n🤖 <b>وضعیت راه‌اندازی خودکار (${escapeHTML(activePreset.name)}):</b>\n` +
+          `🔹 عملیات ست‌آپ (/setup): ${setupOk ? "✅ با موفقیت انجام شد" : '⚠️ در صورت لزوم باز کنید: <a href="' + setupUrl + '">لینک /setup</a>'}\n`;
+      } catch (e) {
+        postDeployNotice = `\n\n⚠️ جهت تکمیل راه‌اندازی، آدرس زیر را یک‌بار در مرورگر باز کنید:\n👉 <code>${rawBaseUrl}/setup</code>\n`;
+      }
     } else if (activePreset && (activePreset.id === "faceless-bot" || activePreset.id === "faceless_chat_bot")) {
       await updateProgress("⏳ در حال اجرای راه‌اندازی خودکار ۳ در ۱ ربات فیسلس (/setup)...");
       try {
@@ -5315,6 +5601,17 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
             await new Promise(r => setTimeout(r, 2500));
             const setupSecretQuery = finalVars.WEBHOOK_SECRET ? `?secret=${encodeURIComponent(finalVars.WEBHOOK_SECRET)}` : "";
             await fetchWithTimeout(`${rawBaseUrl}/setup${setupSecretQuery}`, {}, 8000).catch(() => {});
+          } catch (_) {}
+        } else if (preset && (preset.id === "just_one_game_bot" || preset.id === "kelex_ai_bot" || preset.id === "tg_rich_studio" || preset.id === "chainsaz_bot")) {
+          try {
+            await new Promise(r => setTimeout(r, 2500));
+            let setupUrl = `${rawBaseUrl}/setup`;
+            if (preset.id === "kelex_ai_bot" && finalVars.WEBHOOK_SECRET) {
+              setupUrl += `?secret=${encodeURIComponent(finalVars.WEBHOOK_SECRET)}`;
+            } else if (preset.id === "chainsaz_bot" && finalVars.SETUP_SECRET) {
+              setupUrl += `?key=${encodeURIComponent(finalVars.SETUP_SECRET)}`;
+            }
+            await fetchWithTimeout(setupUrl, {}, 10000).catch(() => {});
           } catch (_) {}
         } else if (preset && preset.id === "telegram_shipper_bot") {
           try {

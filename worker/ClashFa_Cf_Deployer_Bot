@@ -2376,6 +2376,19 @@ async function sendTelegramDocument(chatId, filename, content, env, caption = ""
   }
 }
 
+async function deleteMessage(chatId, messageId, env) {
+  const botToken = env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN;
+  if (!botToken || !messageId) return;
+  const url = `https://api.telegram.org/bot${botToken}/deleteMessage`;
+  try {
+    await fetchWithTimeout(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId })
+    }, 5000);
+  } catch (_) {}
+}
+
 async function sendChatAction(chatId, action, env) {
   const botToken = env.TELEGRAM_BOT_TOKEN || env.BOT_TOKEN;
   if (!botToken) return;
@@ -4124,7 +4137,7 @@ async function executeTelegramDeployment(chatId, session, env) {
   const activePreset = templateIdx !== "custom" ? PRESETS[templateIdx] : null;
 
   await sendChatAction(chatId, "typing", env);
-  const statusMsgId = await sendMessage(chatId, "⚡ در حال خواندن سورس کد قالب...", env);
+  const statusMsgId = await sendMessage(chatId, "<code>[] %</code>\n⚡ در حال خواندن سورس کد قالب...", env);
   const updateProgress = async (msgText) => {
     if (statusMsgId) {
       await editMessageText(chatId, statusMsgId, msgText, env);
@@ -4148,7 +4161,7 @@ async function executeTelegramDeployment(chatId, session, env) {
 
   sourceCode += `\n\n/* Signed: ${generateRandomString(CharsetAlphaNumeric, 24)} */`;
 
-  await updateProgress("🛠️ در حال ساخت دیتابیس‌ها و تنظیم منابع اختصاصی شما...");
+  await updateProgress("<code>[] %</code>\n🛠️ در حال ساخت دیتابیس‌ها و تنظیم منابع اختصاصی...");
   try {
     const activeBindings = [];
     const createdResources = [];
@@ -4343,7 +4356,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
       }
     }
 
-    await updateProgress("🚀 در حال انتشار و استقرار نهایی پروژه در لبه‌های ابری کلادفلر...");
+    await updateProgress("<code>[] %</code>\n🚀 در حال انتشار ورکر روی کلادفلر...");
 
     if (type === "pages") {
       await createPagesProject(account.token, account.id, name, activeBindings);
@@ -4380,7 +4393,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
     }
 
     if (finalVars && Object.keys(finalVars).length > 0) {
-      varsMsg += "\n🔑 <b>مشخصات و متغیرهای ثبت‌شده:</b>\n";
+      varsMsg += "\n🔑 <b>مشخصات و متغیرهای ثبت‌شده</b> (برای مشاهده کلیک کنید):\n<blockquote expandable>";
       for (const [k, v] of Object.entries(finalVars)) {
         if (k.startsWith("D1_ID_")) continue;
         if (k === "BOT_USERNAME") {
@@ -4390,6 +4403,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
           varsMsg += `🔸 <code>${k}</code>: <code>${escapeHTML(v.toString())}</code>\n`;
         }
       }
+      varsMsg += "</blockquote>";
     }
 
     if (activePreset) {
@@ -4455,7 +4469,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
     // Special automated post-deploy webhook setup for Telegram bots
     let postDeployNotice = "";
     if (activePreset && activePreset.id === "telegram_shipper_bot") {
-      await updateProgress("⏳ در حال فعال‌سازی خودکار وبهوک ربات جفت‌چین (شیپر) (/set_webhook)...");
+      await updateProgress("<code>[] %</code>\n⏳ در حال فعال‌سازی خودکار وبهوک ربات جفت‌چین...");
       try {
         await new Promise(resolve => setTimeout(resolve, 3000));
         const setupUrl = `${rawBaseUrl}/set_webhook`;
@@ -4478,7 +4492,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
 `;
       }
     } else if (activePreset && (activePreset.id === "just_one_game_bot" || activePreset.id === "kelex_ai_bot" || activePreset.id === "tg_rich_studio" || activePreset.id === "chainsaz_bot")) {
-      await updateProgress(`⏳ در حال راه‌اندازی خودکار ${escapeHTML(activePreset.name)} (/setup)...`);
+      await updateProgress(`<code>[] %</code>\n⏳ در حال راه‌اندازی خودکار <b>${escapeHTML(activePreset.name)}</b>...`);
       try {
         await new Promise(resolve => setTimeout(resolve, 3000));
         let setupUrl = `${rawBaseUrl}/setup`;
@@ -4495,7 +4509,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
         postDeployNotice = `\n\n⚠️ جهت تکمیل راه‌اندازی، آدرس زیر را یک‌بار در مرورگر باز کنید:\n👉 <code>${rawBaseUrl}/setup</code>\n`;
       }
     } else if (activePreset && (activePreset.id === "faceless-bot" || activePreset.id === "faceless_chat_bot")) {
-      await updateProgress("⏳ در حال اجرای راه‌اندازی خودکار ۳ در ۱ ربات فیسلس (/setup)...");
+      await updateProgress("<code>[] %</code>\n⏳ در حال راه‌اندازی خودکار ۳ در ۱ ربات فیسلس...");
       try {
         await new Promise(resolve => setTimeout(resolve, 3000));
         const setupSecretQuery = finalVars.WEBHOOK_SECRET ? `?secret=${encodeURIComponent(finalVars.WEBHOOK_SECRET)}` : "";
@@ -4511,7 +4525,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
           `👉 <code>${rawBaseUrl}/setup${setupSecretQuery}</code>\n`;
       }
     } else if (activePreset && activePreset.id === "tg_proxy_assistant") {
-      await updateProgress("⏳ در حال فعال‌سازی خودکار وب‌هوک ربات تلگرام...");
+      await updateProgress("<code>[] %</code>\n⏳ در حال فعال‌سازی خودکار وب‌هوک ربات تلگرام...");
       try {
         await new Promise(resolve => setTimeout(resolve, 3000));
         let whOk = false;
@@ -4529,7 +4543,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
         postDeployNotice = `\n\n⚠️ خطا در فعال‌سازی خودکار وب‌هوک: ${e.message}\n`;
       }
     } else if (activePreset && activePreset.id === "cf_decryptor_bot") {
-      await updateProgress("⏳ در حال ثبت و فعال‌سازی خودکار وب‌هوک ربات دیکریپتور (/setup)...");
+      await updateProgress("<code>[] %</code>\n⏳ در حال فعال‌سازی خودکار وب‌هوک ربات دیکریپتور...");
       try {
         await new Promise(resolve => setTimeout(resolve, 3000));
         const setupUrl = `${rawBaseUrl}/setup?action=setWebhook`;
@@ -4544,7 +4558,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
           `🌐 <b>رابط کاربری وب:</b> <a href="${rawBaseUrl}/">${rawBaseUrl}/</a>\n`;
       }
     } else if (activePreset && (activePreset.id === "clashfa_cf_deployer_bot" || activePreset.id === "cf_deployer_bot")) {
-      await updateProgress("⏳ در حال راه‌اندازی و ثبت خودکار وب‌هوک ربات استقرار (/setup)...");
+      await updateProgress("<code>[] %</code>\n⏳ در حال راه‌اندازی و ثبت وب‌هوک ربات استقرار...");
       try {
         await new Promise(resolve => setTimeout(resolve, 3000));
         const setupUrl = `${rawBaseUrl}/setup`;
@@ -4609,29 +4623,47 @@ CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day);
         `🔹 <b>لینک ساب و کانفیگ Trojan:</b>\n<a href="${trojanUrl}">${trojanUrl}</a>\n`;
     }
 
-    const successMsg = `🎉 <b>استقرار با موفقیت کامل انجام شد!</b>\n\n` +
-      `🏷 <b>نام پروژه:</b> <code>${escapeHTML(name)}</code>\n` +
-      `👤 <b>حساب کلادفلر:</b> <code>${escapeHTML(account.name)}</code>\n` +
-      `🌐 <b>آدرس نهایی ورکر:</b>\n` +
-      `<a href="${finalUrl}">${finalUrl}</a>` +
+    const successMsg = `🎉 <b>استقرار با موفقیت کامل انجام شد!</b>\n━━━━━━━━━━━━\n` +
+      `🏷 <b>نام پروژه:</b>\n<code>${escapeHTML(deployedProjectName)}</code>\n` +
+      `👤 <b>حساب کلادفلر:</b>\n<code>${escapeHTML(account.name)}</code>\n` +
+      `🌐 <b>آدرس نهایی:</b>\n<a href="${finalUrl}">${finalUrl}</a>\n━━━━━━━━━━━━` +
       `${customDomainsMsg}` +
       `${varsMsg}${postDeployNotice}${extraLinks}\n\n` +
       `✅ تمام دیتابیس‌ها و متغیرهای لازم ساخته و بایند شدند.`;
 
+    const copyKeyboard = [];
+    const botUserClean = finalVars.BOT_USERNAME ? String(finalVars.BOT_USERNAME).replace(/^@/, "").trim() : "";
+    const isBotPreset = !!(botUserClean || finalVars.BOT_TOKEN || finalVars.TELEGRAM_BOT_TOKEN);
+    if (isBotPreset && botUserClean) {
+      copyKeyboard.push([{ text: "🤖 ورود به ربات", url: "https://t.me/" + botUserClean }]);
+    } else {
+      copyKeyboard.push([{ text: "🌐 باز کردن پنل", url: finalUrl }]);
+    }
+
     const copyBtns = [];
     copyBtns.push({ text: "📋 کپی لینک نهایی", copy_text: { text: finalUrl } });
+    if (finalVars.ADMIN_USERNAME) copyBtns.push({ text: "📋 کپی نام کاربری", copy_text: { text: String(finalVars.ADMIN_USERNAME) } });
+    if (finalVars.ADMIN_PASSWORD) copyBtns.push({ text: "📋 کپی رمز عبور", copy_text: { text: String(finalVars.ADMIN_PASSWORD) } });
+    if (finalVars.PASSWORD) copyBtns.push({ text: "📋 کپی رمز عبور", copy_text: { text: String(finalVars.PASSWORD) } });
     if (finalVars.ADMIN_KEY) copyBtns.push({ text: "📋 کپی ADMIN_KEY", copy_text: { text: String(finalVars.ADMIN_KEY) } });
     if (finalVars.SECRET) copyBtns.push({ text: "📋 کپی SECRET", copy_text: { text: String(finalVars.SECRET) } });
+    if (finalVars.SETUP_SECRET) copyBtns.push({ text: "📋 کپی SETUP_SECRET", copy_text: { text: String(finalVars.SETUP_SECRET) } });
+    if (finalVars.WEBHOOK_SECRET) copyBtns.push({ text: "📋 کپی WEBHOOK_SECRET", copy_text: { text: String(finalVars.WEBHOOK_SECRET) } });
     if (finalVars.uuid) copyBtns.push({ text: "📋 کپی UUID", copy_text: { text: String(finalVars.uuid) } });
-    if (finalVars.PASSWORD) copyBtns.push({ text: "📋 کپی رمز عبور", copy_text: { text: String(finalVars.PASSWORD) } });
+    if (finalVars.UUID) copyBtns.push({ text: "📋 کپی UUID", copy_text: { text: String(finalVars.UUID) } });
     if (finalVars.BOT_TOKEN) copyBtns.push({ text: "📋 کپی توکن ربات", copy_text: { text: String(finalVars.BOT_TOKEN) } });
+    if (finalVars.TELEGRAM_BOT_TOKEN && finalVars.TELEGRAM_BOT_TOKEN !== finalVars.BOT_TOKEN) {
+      copyBtns.push({ text: "📋 کپی توکن ربات", copy_text: { text: String(finalVars.TELEGRAM_BOT_TOKEN) } });
+    }
 
-    const copyKeyboard = [];
     for (let i = 0; i < copyBtns.length; i += 2) {
       copyKeyboard.push(copyBtns.slice(i, i + 2));
     }
     copyKeyboard.push([{ text: "🏠 منوی اصلی", callback_data: "go_main" }]);
 
+    if (statusMsgId) {
+      await deleteMessage(chatId, statusMsgId, env);
+    }
     return sendMessage(chatId, successMsg, env, false, copyKeyboard);
 
   } catch (err) {

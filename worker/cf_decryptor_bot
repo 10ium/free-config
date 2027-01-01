@@ -11770,17 +11770,26 @@ var Keyboards = {
       ]
     ]
   }),
-  queueActions: (count) => ({
-    inline_keyboard: [
-      [
+  queueActions: (count, webAppUrl = null) => {
+    const rows = [];
+    if (webAppUrl) {
+      rows.push([
+        { text: `\u{1F4F1} \u0628\u0627\u0632\u06AF\u0634\u0627\u06CC\u06CC \u062F\u0631 \u0645\u06CC\u0646\u06CC\u200C\u0627\u067E (${count})`, web_app: { url: webAppUrl } }
+      ]);
+      rows.push([
+        { text: "\u2601\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u0648\u0631\u06A9\u0631", callback_data: "action_decrypt", style: "success" }
+      ]);
+    } else {
+      rows.push([
         { text: `\u26A1 \u0634\u0631\u0648\u0639 \u067E\u0631\u062F\u0627\u0632\u0634 (${count} \u0648\u0631\u0648\u062F\u06CC)`, callback_data: "action_decrypt", style: "success" }
-      ],
-      [
-        { text: "\u{1F5D1} \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u0635\u0641", callback_data: "action_clear", style: "danger" },
-        { text: "\u2699\uFE0F \u062A\u0646\u0638\u06CC\u0645\u0627\u062A", callback_data: "action_settings" }
-      ]
-    ]
-  }),
+      ]);
+    }
+    rows.push([
+      { text: "\u{1F5D1} \u067E\u0627\u06A9\u200C\u0633\u0627\u0632\u06CC \u0635\u0641", callback_data: "action_clear", style: "danger" },
+      { text: "\u2699\uFE0F \u062A\u0646\u0638\u06CC\u0645\u0627\u062A", callback_data: "action_settings" }
+    ]);
+    return { inline_keyboard: rows };
+  },
   passwordActions: (fileId) => ({
     inline_keyboard: [
       [
@@ -13824,7 +13833,30 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     const count = currentQueue.length || queueLen;
     if (count === 0) return;
     const qText = Messages.queueUpdated(count, label);
-    const replyMarkup = Keyboards.queueActions(count);
+    let webAppUrl = null;
+    try {
+      const limits = await sessionMgr.getAdminLimits();
+      if ((limits.decryptMode || "client") === "client" && baseUrl && sessionMgr.kv) {
+        const jobId = `j${Date.now().toString(36)}${Math.floor(Math.random() * 1e4).toString(36)}`;
+        const jobData = {
+          chatId,
+          userId,
+          count,
+          createdAt: Date.now(),
+          files: currentQueue.map((f) => ({
+            fileId: f.fileId || "",
+            fileName: f.fileName || f.name || "config",
+            kind: f.text ? "text" : f.url ? "url" : "file",
+            text: f.text ? String(f.text).slice(0, 6e4) : "",
+            url: f.url || ""
+          }))
+        };
+        await sessionMgr.kv.put(`djob:${jobId}`, JSON.stringify(jobData), { expirationTtl: 600 });
+        webAppUrl = `${baseUrl}/decrypt-app?job=${jobId}`;
+      }
+    } catch {
+    }
+    const replyMarkup = Keyboards.queueActions(count, webAppUrl);
     const active = await sessionMgr.getActiveQueueMsg(userId);
     if (active && active.messageId && active.chatId === chatId) {
       try {
@@ -15928,25 +15960,112 @@ if (tg) { tg.ready(); tg.expand(); }
 const jobId = ${JSON.stringify(jobId)};
 const statusEl = document.getElementById('status');
 const outEl = document.getElementById('out');
-async function runJob(file) {
+
+const PROXY_URI_RE = /(?:vless|vmess|trojan|ss|ssr|hysteria2|hy2|hysteria|tuic|wireguard|wg|socks5?|http|https|naive|anytls|snell|ssh|masque):\\/\\/[^\\s"'<>]+/gi;
+function b64decBytes(s) {
+  let c = String(s || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+  while (c.length % 4) c += '=';
+  const bin = atob(c);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function extractLinksFromText(txt) {
+  const found = [];
+  const matches = String(txt || '').match(PROXY_URI_RE);
+  if (matches) for (const m of matches) found.push(m);
+  return found;
+}
+async function tryBrowserDecrypt(buf, fileName) {
+  const name = String(fileName || '').toLowerCase();
+  const bytes = new Uint8Array(buf);
+  const td = new TextDecoder('utf-8', { fatal: false });
+  // 1. V2Box (.v2box) using WebCrypto AES-256-GCM on user device
+  if (name.endsWith('.v2box')) {
+    try {
+      const obj = JSON.parse(td.decode(bytes).trim());
+      if (obj && obj.magic === 'v2box_export' && !obj.isPasswordProtected && obj.ciphertext && obj.nonce && obj.tag) {
+        const keyBytes = new TextEncoder().encode('V2BoxEncryptionKey2026_Secret!#%');
+        const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+        const ct = b64decBytes(obj.ciphertext);
+        const tag = b64decBytes(obj.tag);
+        const sealed = new Uint8Array(ct.length + tag.length);
+        sealed.set(ct, 0); sealed.set(tag, ct.length);
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decBytes(obj.nonce) }, key, sealed);
+        const links = extractLinksFromText(td.decode(plain));
+        if (links.length) return { mode: 'device', links };
+      }
+    } catch {}
+  }
+  // 2. ZedSecure (.zsx v2 mode 0) using WebCrypto AES-256-GCM on user device
+  if (name.endsWith('.zsx') && bytes.length > 33 && bytes[0] === 0x5a && bytes[1] === 0x53 && bytes[2] === 0x58 && bytes[3] === 0x31 && bytes[4] === 0x02) {
+    try {
+      const keyHash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ZedSecure .zsx v2'));
+      const key = await crypto.subtle.importKey('raw', keyHash, 'AES-GCM', false, ['decrypt']);
+      const meta = JSON.parse(td.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(5, 17), additionalData: bytes.slice(0, 5) }, key, bytes.slice(17))));
+      if (meta && meta.mode === 0) {
+        const cfgPlain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64decBytes(meta.cfgNonce), additionalData: new TextEncoder().encode('zsx-cfg-v1') }, key, b64decBytes(meta.cfgCipher));
+        const links = extractLinksFromText(td.decode(cfgPlain));
+        if (links.length) return { mode: 'device', links };
+      }
+    } catch {}
+  }
+  // 3. Sing-box .bpf using browser DecompressionStream('gzip')
+  if (name.endsWith('.bpf') && typeof DecompressionStream !== 'undefined') {
+    for (let i = 0; i < Math.min(10, bytes.length - 2); i++) {
+      if (bytes[i] === 0x1f && bytes[i + 1] === 0x8b) {
+        const ds = new DecompressionStream('gzip');
+        const stream = new Blob([bytes.slice(i)]).stream().pipeThrough(ds);
+        const text = await new Response(stream).text();
+        const links = extractLinksFromText(text);
+        if (links.length) return { mode: 'device', links };
+        break;
+      }
+    }
+  }
+  // 4. Plain text / URI / v2box://locked= / zedsecure:// / Base64
+  if (name.endsWith('.txt') || name.endsWith('.conf') || name.endsWith('.sub') || name.endsWith('.list')) {
+    const txt = td.decode(bytes).trim();
+    if (txt.toLowerCase().startsWith('v2box://locked=')) {
+      const links = extractLinksFromText(td.decode(b64decBytes(txt.slice(15))));
+      if (links.length) return { mode: 'device', links };
+    }
+    const direct = extractLinksFromText(txt);
+    if (direct.length) return { mode: 'device', links: direct };
+  }
+  return null;
+}
+async function decryptSingleFile(blob, fileName) {
+  const buf = await blob.arrayBuffer();
+  const local = await tryBrowserDecrypt(buf, fileName);
+  if (local && local.links.length) return local;
+  // Fallback to Worker API for legacy binary ciphers (npvt/npvs/ehi/sip/dark/nm/hat/slip/tls/hc)
+  const fd = new FormData();
+  fd.append('file', blob, fileName);
+  const res = await fetch('/api/decrypt', { method: 'POST', body: fd });
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || '\u062E\u0637\u0627 \u062F\u0631 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC');
+  const links = (data.xrayLinks || []).map(l => l.link || l).filter(Boolean);
+  return { mode: 'worker-fallback', links };
+}
+async function finishAndClose(allLinks, fileCount, deviceCount) {
+  if (jobId) {
+    await fetch('/api/decrypt-job/' + encodeURIComponent(jobId) + '/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ok: true, count: allLinks.length, links: allLinks, fileCount, deviceCount })
+    });
+  }
+  statusEl.textContent = '\u2705 ' + allLinks.length + ' \u06A9\u0627\u0646\u0641\u06CC\u06AF \u0627\u0633\u062A\u062E\u0631\u0627\u062C \u0648 \u0628\u0647 \u0686\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (' + deviceCount + '/' + fileCount + ' \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627).';
+  outEl.style.display = 'block';
+  outEl.textContent = allLinks.slice(0, 10).join('\\n') || 'Done';
+  if (tg) setTimeout(() => tg.close(), 900);
+}
+async function runManualFile(file) {
   try {
     statusEl.textContent = '\u062F\u0631 \u062D\u0627\u0644 \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627...';
-    const fd = new FormData();
-    fd.append('file', file);
-    const res = await fetch('/api/decrypt', { method: 'POST', body: fd });
-    const data = await res.json();
-    if (!res.ok || data.error) throw new Error(data.error || '\u062E\u0637\u0627 \u062F\u0631 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC');
-    if (jobId) {
-      await fetch('/api/decrypt-job/' + encodeURIComponent(jobId) + '/complete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ok: true, count: (data.xrayLinks || []).length, links: data.xrayLinks || [], fileName: file.name })
-      });
-    }
-    statusEl.textContent = '\u2705 \u0627\u0646\u062C\u0627\u0645 \u0634\u062F! \u062E\u0631\u0648\u062C\u06CC \u0628\u0647 \u0686\u062A \u0631\u0628\u0627\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.';
-    outEl.style.display = 'block';
-    outEl.textContent = (data.xrayLinks || []).slice(0, 10).map(l => l.link || l).join('\\n') || 'Done';
-    if (tg) setTimeout(() => tg.close(), 700);
+    const r = await decryptSingleFile(file, file.name);
+    await finishAndClose(r.links, 1, r.mode === 'device' ? 1 : 0);
   } catch (err) {
     statusEl.textContent = '\u274C ' + (err.message || err);
   }
@@ -15954,12 +16073,38 @@ async function runJob(file) {
 document.getElementById('runBtn').addEventListener('click', () => {
   const f = document.getElementById('fileInput').files[0];
   if (!f) { statusEl.textContent = '\u0644\u0637\u0641\u0627\u064B \u0627\u0628\u062A\u062F\u0627 \u06CC\u06A9 \u0641\u0627\u06CC\u0644 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.'; return; }
-  runJob(f);
+  runManualFile(f);
 });
 if (jobId) {
-  fetch('/api/decrypt-job/' + encodeURIComponent(jobId)).then(r => r.json()).then(meta => {
-    if (meta && meta.fileName) statusEl.textContent = '\u0641\u0627\u06CC\u0644 \u0622\u0645\u0627\u062F\u0647: ' + meta.fileName;
-  }).catch(() => {});
+  (async () => {
+    try {
+      const metaRes = await fetch('/api/decrypt-job/' + encodeURIComponent(jobId));
+      const meta = await metaRes.json();
+      if (!meta || !Array.isArray(meta.files) || !meta.files.length) return;
+      document.getElementById('picker').style.display = 'none';
+      const allLinks = [];
+      let deviceCount = 0;
+      for (let i = 0; i < meta.files.length; i++) {
+        const f = meta.files[i];
+        statusEl.textContent = '\u062F\u0631 \u062D\u0627\u0644 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC ' + (i + 1) + ' \u0627\u0632 ' + meta.files.length + ': ' + (f.fileName || 'file');
+        try {
+          if (f.kind === 'text' && f.text) {
+            const links = extractLinksFromText(f.text);
+            if (links.length) { allLinks.push(...links); deviceCount++; continue; }
+          }
+          const fRes = await fetch('/api/decrypt-job/' + encodeURIComponent(jobId) + '/file/' + i);
+          if (!fRes.ok) continue;
+          const blob = await fRes.blob();
+          const r = await decryptSingleFile(blob, f.fileName || 'config');
+          allLinks.push(...r.links);
+          if (r.mode === 'device') deviceCount++;
+        } catch {}
+      }
+      await finishAndClose(Array.from(new Set(allLinks)), meta.files.length, deviceCount);
+    } catch (e) {
+      statusEl.textContent = '\u274C ' + (e.message || e);
+    }
+  })();
 }
 </script>
 </body>
@@ -15969,10 +16114,26 @@ if (jobId) {
     if (url.pathname.startsWith("/api/decrypt-job/")) {
       const rest = url.pathname.slice("/api/decrypt-job/".length);
       const isComplete = rest.endsWith("/complete");
-      const jobId = (isComplete ? rest.slice(0, -"/complete".length) : rest).replace(/[^a-zA-Z0-9_-]/g, "");
+      const fileMatch = rest.match(/^([^/]+)\/file\/(\d+)$/);
+      const jobId = (fileMatch ? fileMatch[1] : isComplete ? rest.slice(0, -"/complete".length) : rest).replace(/[^a-zA-Z0-9_-]/g, "");
       const kvKey = `djob:${jobId}`;
       if (!jobId) {
         return new Response(JSON.stringify({ error: "Invalid job id" }), { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+      if (request.method === "GET" && fileMatch) {
+        const job = env.BOT_KV ? await env.BOT_KV.get(kvKey, "json") : null;
+        const idx = parseInt(fileMatch[2], 10);
+        const item = job?.files?.[idx];
+        if (!item) return new Response("File not found", { status: 404 });
+        if (item.text) {
+          return new Response(item.text, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+        }
+        if (item.fileId && env.BOT_TOKEN) {
+          const bot = new TelegramBot(env.BOT_TOKEN);
+          const buf = await bot.downloadFile(item.fileId);
+          return new Response(buf, { headers: { "Content-Type": "application/octet-stream" } });
+        }
+        return new Response("File unavailable", { status: 404 });
       }
       if (request.method === "GET" && !isComplete) {
         const job = env.BOT_KV ? await env.BOT_KV.get(kvKey, "json") : null;
@@ -15986,13 +16147,23 @@ if (jobId) {
           const bot = new TelegramBot(env.BOT_TOKEN);
           const links = Array.isArray(body.links) ? body.links.map((l) => typeof l === "string" ? l : l?.link).filter(Boolean) : [];
           if (links.length > 0) {
+            const devInfo = body.fileCount ? ` (${body.deviceCount || 0}/${body.fileCount} \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627)` : "";
             const preview = links.slice(0, 15).join("\n");
-            await bot.sendMessage(job.chatId, `\u2705 <b>\u0646\u062A\u06CC\u062C\u0647 \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627 (${links.length} \u06A9\u0627\u0646\u0641\u06CC\u06AF):</b>
+            await bot.sendMessage(job.chatId, `\u2705 <b>\u0646\u062A\u06CC\u062C\u0647 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC${devInfo}: ${links.length} \u06A9\u0627\u0646\u0641\u06CC\u06AF</b>
 
 <code>${preview}</code>`).catch(() => {
             });
+            if (links.length > 15) {
+              await bot.sendDocument(job.chatId, Buffer.from(links.join("\n"), "utf8"), "decrypted_configs.txt", `\u{1F4C4} \u0641\u0627\u06CC\u0644 \u06A9\u0627\u0645\u0644 (${links.length} \u06A9\u0627\u0646\u0641\u06CC\u06AF)`).catch(() => {
+              });
+            }
           } else {
-            await bot.sendMessage(job.chatId, `\u2139\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0641\u0627\u06CC\u0644 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627 \u0627\u0646\u062C\u0627\u0645 \u0634\u062F (${body.fileName || "file"}).`).catch(() => {
+            await bot.sendMessage(job.chatId, `\u2139\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u062A\u0645\u0627\u0645 \u0634\u062F \u0627\u0645\u0627 \u06A9\u0627\u0646\u0641\u06CC\u06AF \u0645\u0639\u062A\u0628\u0631\u06CC \u0627\u0633\u062A\u062E\u0631\u0627\u062C \u0646\u0634\u062F.`).catch(() => {
+            });
+          }
+          if (job.userId) {
+            const sm = new SessionManager(env.BOT_KV);
+            await sm.clearQueue(job.userId).catch(() => {
             });
           }
         }

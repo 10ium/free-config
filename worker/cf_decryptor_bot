@@ -2938,6 +2938,7 @@ var SessionManager = class {
       awaitingDestination: accum.awaitingDestination || false,
       awaitingSubRename: accum.awaitingSubRename || null,
       awaitingMaxConfigsCount: accum.awaitingMaxConfigsCount || false,
+      awaitingPasswordAdd: accum.awaitingPasswordAdd || false,
       awaitingAdminInput: accum.awaitingAdminInput || null,
       lastBatchProfiles: accum.lastBatchProfiles || [],
       lastBatchStats: accum.lastBatchStats || null,
@@ -2958,6 +2959,7 @@ var SessionManager = class {
       awaitingDestination: session.awaitingDestination || false,
       awaitingSubRename: session.awaitingSubRename || null,
       awaitingMaxConfigsCount: session.awaitingMaxConfigsCount || false,
+      awaitingPasswordAdd: session.awaitingPasswordAdd || false,
       awaitingAdminInput: session.awaitingAdminInput || null,
       lastBatchProfiles: session.lastBatchProfiles || [],
       lastBatchStats: session.lastBatchStats || null,
@@ -6821,6 +6823,78 @@ function decryptSip(fileBytes, fileName = "SocksIP") {
     rawFields: raw,
     profiles
   };
+}
+
+// src/core/passwords.js
+var MAX_LEARNED_PASSWORDS = 100;
+var MEM_PASSWORDS = /* @__PURE__ */ new Map();
+function normalizeList(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((item) => item && typeof item.value === "string" && item.value.trim().length > 0).map((item) => ({
+    value: item.value.trim(),
+    useCount: Math.max(1, Number(item.useCount) || 1),
+    lastUsedAt: Number(item.lastUsedAt) || Date.now()
+  })).sort((a, b) => b.useCount - a.useCount || b.lastUsedAt - a.lastUsedAt).slice(0, MAX_LEARNED_PASSWORDS);
+}
+function maskPassword(pw) {
+  const s = String(pw || "");
+  if (s.length <= 2) return "**";
+  if (s.length <= 6) return s.slice(0, 1) + "*".repeat(s.length - 2) + s.slice(-1);
+  return s.slice(0, 2) + "\u2022\u2022\u2022\u2022" + s.slice(-2);
+}
+async function getLearnedPasswords(kv, userId) {
+  if (!userId) return [];
+  const uid = String(userId);
+  if (kv) {
+    try {
+      const val = await kv.get(`pw:${uid}`, "json");
+      if (Array.isArray(val)) {
+        const clean = normalizeList(val);
+        MEM_PASSWORDS.set(uid, clean);
+        return clean;
+      }
+    } catch {
+    }
+  }
+  return [...MEM_PASSWORDS.get(uid) || []];
+}
+async function saveLearnedPasswords(kv, userId, list) {
+  const uid = String(userId);
+  const clean = normalizeList(list);
+  MEM_PASSWORDS.set(uid, clean);
+  if (kv) {
+    try {
+      await kv.put(`pw:${uid}`, JSON.stringify(clean));
+    } catch {
+    }
+  }
+  return clean;
+}
+async function recordLearnedPassword(kv, userId, rawPassword) {
+  if (!userId) return [];
+  const pw = String(rawPassword || "").trim();
+  if (!pw || pw.length > 256) return await getLearnedPasswords(kv, userId);
+  const list = await getLearnedPasswords(kv, userId);
+  const idx = list.findIndex((item) => item.value === pw);
+  if (idx !== -1) {
+    list[idx].useCount += 1;
+    list[idx].lastUsedAt = Date.now();
+  } else {
+    list.push({ value: pw, useCount: 1, lastUsedAt: Date.now() });
+  }
+  return await saveLearnedPasswords(kv, userId, list);
+}
+async function removeLearnedPassword(kv, userId, index) {
+  if (!userId) return [];
+  const list = await getLearnedPasswords(kv, userId);
+  const i2 = parseInt(index, 10);
+  if (isNaN(i2) || i2 < 0 || i2 >= list.length) return list;
+  list.splice(i2, 1);
+  return await saveLearnedPasswords(kv, userId, list);
+}
+async function clearLearnedPasswords(kv, userId) {
+  if (!userId) return [];
+  return await saveLearnedPasswords(kv, userId, []);
 }
 
 // src/parsers/ehi.js
@@ -11848,6 +11922,12 @@ var Keyboards = {
       ]);
     }
     buttons.push([
+      {
+        text: "\u{1F511} \u0631\u0645\u0632\u0647\u0627\u06CC \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647",
+        callback_data: "settings_passwords_menu"
+      }
+    ]);
+    buttons.push([
       { text: `\u{1F4CD} \u0645\u0642\u0635\u062F: ${s.destination === "pv" ? "\u067E\u06CC\u0648\u06CC \u0631\u0628\u0627\u062A" : s.destination === "channel" ? "\u06A9\u0627\u0646\u0627\u0644" : s.destination === "group" ? "\u06AF\u0631\u0648\u0647" : "\u062A\u0627\u067E\u06CC\u06A9"}`, callback_data: "cycle_destination" }
     ]);
     if (s.destination !== "pv") {
@@ -12057,7 +12137,22 @@ var Keyboards = {
         { text: "\u{1F310} \u0633\u0627\u062E\u062A / \u0630\u062E\u06CC\u0631\u0647 \u062F\u0631 \u0644\u06CC\u0646\u06A9 \u0627\u0634\u062A\u0631\u0627\u06A9 \u0622\u0646\u0644\u0627\u06CC\u0646", callback_data: "sub_save_options" }
       ]
     ]
-  })
+  }),
+  passwordsMenu: (list = []) => {
+    const rows = [
+      [{ text: "\u2795 \u0627\u0641\u0632\u0648\u062F\u0646 \u0631\u0645\u0632", callback_data: "pw_add_prompt", style: "success" }]
+    ];
+    list.slice(0, 12).forEach((item, i2) => {
+      rows.push([
+        { text: `\u{1F5D1} \u062D\u0630\u0641 #${i2 + 1} (${item.useCount}\xD7)`, callback_data: `pw_del_${i2}`, style: "danger" }
+      ]);
+    });
+    if (list.length > 0) {
+      rows.push([{ text: "\u{1F9F9} \u067E\u0627\u06A9 \u06A9\u0631\u062F\u0646 \u0647\u0645\u0647", callback_data: "pw_clear_all", style: "danger" }]);
+    }
+    rows.push([{ text: "\u{1F519} \u0628\u0627\u0632\u06AF\u0634\u062A", callback_data: "action_settings" }]);
+    return { inline_keyboard: rows };
+  }
 };
 
 // src/core/subscriptions.js
@@ -13195,6 +13290,44 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       });
       return;
     }
+    if (data === "settings_passwords_menu") {
+      session2.awaitingPasswordAdd = false;
+      await sessionMgr.save(userId2, session2);
+      const list = await getLearnedPasswords(sessionMgr.kv, userId2);
+      const lines = list.slice(0, 12).map((item, i2) => `${i2 + 1}. <code>${escapeHtml(maskPassword(item.value))}</code> \u2014 ${item.useCount}\xD7 \u0645\u0648\u0641\u0642`);
+      const body = list.length > 0 ? `\u{1F511} <b>\u0644\u06CC\u0633\u062A \u0631\u0645\u0632\u0647\u0627\u06CC \u0645\u0648\u0641\u0642 \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 (${list.length} \u0639\u062F\u062F):</b>
+
+${lines.join("\n")}
+
+<i>\u0627\u0628\u062A\u062F\u0627 \u0631\u0645\u0632 \u0627\u0632 \u067E\u0633\u062A/\u06A9\u067E\u0634\u0646 \u062E\u0648\u0627\u0646\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F\u061B \u0627\u06AF\u0631 \u0646\u0634\u062F \u0627\u06CC\u0646 \u0644\u06CC\u0633\u062A \u0628\u0647 \u062A\u0631\u062A\u06CC\u0628 \u0628\u06CC\u0634\u062A\u0631\u06CC\u0646 \u0645\u0648\u0641\u0642\u06CC\u062A \u062A\u0633\u062A \u0645\u06CC\u200C\u0634\u0648\u062F.</i>` : "\u{1F511} <b>\u0644\u06CC\u0633\u062A \u0631\u0645\u0632\u0647\u0627\u06CC \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0634\u0645\u0627 \u0641\u0639\u0644\u0627\u064B \u062E\u0627\u0644\u06CC \u0627\u0633\u062A.</b>\n\n\u0647\u0631 \u0631\u0645\u0632\u06CC \u06A9\u0647 \u0628\u0627 \u0622\u0646 \u0641\u0627\u06CC\u0644\u06CC \u0631\u0627 \u0628\u0627\u0632 \u06A9\u0646\u06CC\u062F \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u06CC\u0646\u062C\u0627 \u0630\u062E\u06CC\u0631\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F \u06CC\u0627 \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u062F\u0633\u062A\u06CC \u0627\u0636\u0627\u0641\u0647 \u06A9\u0646\u06CC\u062F.";
+      await bot.answerCallbackQuery(cq.id);
+      await bot.editMessageText(chatId2, msgId, body, { replyMarkup: Keyboards.passwordsMenu(list) });
+      return;
+    }
+    if (data === "pw_add_prompt") {
+      session2.awaitingPasswordAdd = true;
+      await sessionMgr.save(userId2, session2);
+      await bot.answerCallbackQuery(cq.id);
+      await bot.sendMessage(chatId2, "\u{1F511} \u0644\u0637\u0641\u0627\u064B \u0631\u0645\u0632\u06CC \u06A9\u0647 \u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u06CC\u062F \u0628\u0647 \u0644\u06CC\u0633\u062A \u062A\u0633\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u0636\u0627\u0641\u0647 \u0634\u0648\u062F \u0631\u0627 \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646\u06CC\u062F:");
+      return;
+    }
+    if (data.startsWith("pw_del_")) {
+      const idx = parseInt(data.slice("pw_del_".length), 10);
+      const list = await removeLearnedPassword(sessionMgr.kv, userId2, idx);
+      const lines = list.slice(0, 12).map((item, i2) => `${i2 + 1}. <code>${escapeHtml(maskPassword(item.value))}</code> \u2014 ${item.useCount}\xD7 \u0645\u0648\u0641\u0642`);
+      const body = list.length > 0 ? `\u{1F511} <b>\u0644\u06CC\u0633\u062A \u0631\u0645\u0632\u0647\u0627\u06CC \u0645\u0648\u0641\u0642 \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 (${list.length} \u0639\u062F\u062F):</b>
+
+${lines.join("\n")}` : "\u{1F511} <b>\u0644\u06CC\u0633\u062A \u0631\u0645\u0632\u0647\u0627\u06CC \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0634\u0645\u0627 \u062E\u0627\u0644\u06CC \u0634\u062F.</b>";
+      await bot.answerCallbackQuery(cq.id, { text: "\u062D\u0630\u0641 \u0634\u062F \u2705" });
+      await bot.editMessageText(chatId2, msgId, body, { replyMarkup: Keyboards.passwordsMenu(list) });
+      return;
+    }
+    if (data === "pw_clear_all") {
+      await clearLearnedPasswords(sessionMgr.kv, userId2);
+      await bot.answerCallbackQuery(cq.id, { text: "\u06A9\u0644 \u0644\u06CC\u0633\u062A \u067E\u0627\u06A9 \u0634\u062F \u{1F9F9}" });
+      await bot.editMessageText(chatId2, msgId, "\u{1F511} <b>\u0644\u06CC\u0633\u062A \u0631\u0645\u0632\u0647\u0627\u06CC \u0630\u062E\u06CC\u0631\u0647\u200C\u0634\u062F\u0647 \u0634\u0645\u0627 \u067E\u0627\u06A9 \u0634\u062F.</b>", { replyMarkup: Keyboards.passwordsMenu([]) });
+      return;
+    }
     if (data === "settings_manage_subs") {
       session2.awaitingSubRename = null;
       session2.awaitingMaxConfigsCount = false;
@@ -13537,6 +13670,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     try {
       const firstBytes = await getFileBytes(fileMeta);
       const decResult = await processFileDecryption(firstBytes, fileMeta.fileName, password, session.settings);
+      await recordLearnedPassword(sessionMgr.kv, userId, password);
       const successfulFiles = [{ fileName: fileMeta.fileName, decResult }];
       const stillPending = [];
       const otherFiles = pendingList.filter((f) => f.fileId !== fileMeta.fileId);
@@ -13652,6 +13786,18 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     }
     return;
   }
+  if (session.awaitingPasswordAdd && text && !text.startsWith("/")) {
+    session.awaitingPasswordAdd = false;
+    await sessionMgr.save(userId, session);
+    const list = await recordLearnedPassword(sessionMgr.kv, userId, text.trim());
+    const lines = list.slice(0, 12).map((item, i2) => `${i2 + 1}. <code>${escapeHtml(maskPassword(item.value))}</code> \u2014 ${item.useCount}\xD7 \u0645\u0648\u0641\u0642`);
+    await bot.sendMessage(chatId, `\u2705 <b>\u0631\u0645\u0632 \u0628\u0647 \u0644\u06CC\u0633\u062A \u062A\u0633\u062A \u062E\u0648\u062F\u06A9\u0627\u0631 \u0627\u0636\u0627\u0641\u0647 \u0634\u062F!</b>
+
+${lines.join("\n")}`, {
+      replyMarkup: Keyboards.passwordsMenu(list)
+    });
+    return;
+  }
   if (session.awaitingMaxConfigsCount && text && !text.startsWith("/")) {
     const num = parseNumericOrUnlimitedInput(text);
     if (isNaN(num) || num < 1 || num > 1e4) {
@@ -13729,7 +13875,7 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
     }
   }
   if (text.startsWith("/")) {
-    if (session.awaitingPasswordFor || session.awaitingDestination || session.awaitingSubRename || session.awaitingMaxConfigsCount || session.awaitingAdminInput) {
+    if (session.awaitingPasswordFor || session.awaitingDestination || session.awaitingSubRename || session.awaitingMaxConfigsCount || session.awaitingPasswordAdd || session.awaitingAdminInput) {
       session.awaitingPasswordFor = null;
       session.awaitingDestination = false;
       session.awaitingSubRename = null;
@@ -16047,20 +16193,41 @@ async function tryBrowserDecrypt(buf, fileName) {
   }
   return null;
 }
-async function decryptSingleFile(blob, fileName, password = '') {
+async function decryptSingleFile(blob, fileName, password = '', learnedPasswords = []) {
   const buf = await blob.arrayBuffer();
+  const u8 = new Uint8Array(buf);
+  const tryOrder = [];
+  if (password) tryOrder.push(password);
+  tryOrder.push('');
+  for (const lp of (learnedPasswords || [])) {
+    if (lp && !tryOrder.includes(lp)) tryOrder.push(lp);
+  }
   if (window.ClientDecryptor && typeof window.ClientDecryptor.decryptFileInBrowser === 'function') {
-    try {
-      const res = await window.ClientDecryptor.decryptFileInBrowser(new Uint8Array(buf), fileName, password);
-      if (res && ((res.links && res.links.length) || (res.profiles && res.profiles.length))) {
-        return { mode: 'device', links: res.links || [] };
+    let lastPassErr = null;
+    for (const cand of tryOrder) {
+      try {
+        const res = await window.ClientDecryptor.decryptFileInBrowser(u8, fileName, cand);
+        if (res && ((res.links && res.links.length) || (res.profiles && res.profiles.length))) {
+          return { mode: 'device', links: res.links || [], usedPassword: cand || '' };
+        }
+      } catch (e) {
+        if (e && (e.needsPassword || e.invalidPassword || /\u0631\u0645\u0632/.test(String(e.message || '')))) {
+          lastPassErr = e;
+          continue;
+        }
       }
-    } catch (e) {
-      if (e && (e.needsPassword || /\u0631\u0645\u0632/.test(String(e.message || '')))) throw e;
+    }
+    if (lastPassErr) {
+      const manual = prompt('\u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 \u0631\u0645\u0632\u062F\u0627\u0631 \u0627\u0633\u062A. \u0644\u0637\u0641\u0627\u064B \u0631\u0645\u0632 \u0622\u0646 \u0631\u0627 \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F: ' + fileName);
+      if (manual && manual.trim()) {
+        const res = await window.ClientDecryptor.decryptFileInBrowser(u8, fileName, manual.trim());
+        return { mode: 'device', links: res.links || [], usedPassword: manual.trim() };
+      }
+      throw lastPassErr;
     }
   }
   const local = await tryBrowserDecrypt(buf, fileName);
-  if (local && local.links.length) return local;
+  if (local && local.links.length) return { ...local, usedPassword: '' };
   // Last-resort fallback to Worker API only if browser engine cannot handle file
   const fd = new FormData();
   fd.append('file', blob, fileName);
@@ -16068,14 +16235,14 @@ async function decryptSingleFile(blob, fileName, password = '') {
   const data = await res.json();
   if (!res.ok || data.error) throw new Error(data.error || '\u062E\u0637\u0627 \u062F\u0631 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC');
   const links = (data.xrayLinks || []).map(l => l.link || l).filter(Boolean);
-  return { mode: 'worker-fallback', links };
+  return { mode: 'worker-fallback', links, usedPassword: '' };
 }
-async function finishAndClose(allLinks, fileCount, deviceCount) {
+async function finishAndClose(allLinks, fileCount, deviceCount, usedPasswords = []) {
   if (jobId) {
     await fetch('/api/decrypt-job/' + encodeURIComponent(jobId) + '/complete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ok: true, count: allLinks.length, links: allLinks, fileCount, deviceCount })
+      body: JSON.stringify({ ok: true, count: allLinks.length, links: allLinks, fileCount, deviceCount, usedPasswords })
     });
   }
   statusEl.textContent = '\u2705 ' + allLinks.length + ' \u06A9\u0627\u0646\u0641\u06CC\u06AF \u0627\u0633\u062A\u062E\u0631\u0627\u062C \u0648 \u0628\u0647 \u0686\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F (' + deviceCount + '/' + fileCount + ' \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627).';
@@ -16105,6 +16272,8 @@ if (jobId) {
       if (!meta || !Array.isArray(meta.files) || !meta.files.length) return;
       document.getElementById('picker').style.display = 'none';
       const allLinks = [];
+      const usedPasswords = [];
+      const learned = Array.isArray(meta.learnedPasswords) ? meta.learnedPasswords : [];
       let deviceCount = 0;
       for (let i = 0; i < meta.files.length; i++) {
         const f = meta.files[i];
@@ -16117,12 +16286,13 @@ if (jobId) {
           const fRes = await fetch('/api/decrypt-job/' + encodeURIComponent(jobId) + '/file/' + i);
           if (!fRes.ok) continue;
           const blob = await fRes.blob();
-          const r = await decryptSingleFile(blob, f.fileName || 'config');
+          const r = await decryptSingleFile(blob, f.fileName || 'config', '', learned);
           allLinks.push(...r.links);
+          if (r.usedPassword) usedPasswords.push(r.usedPassword);
           if (r.mode === 'device') deviceCount++;
         } catch {}
       }
-      await finishAndClose(Array.from(new Set(allLinks)), meta.files.length, deviceCount);
+      await finishAndClose(Array.from(new Set(allLinks)), meta.files.length, deviceCount, Array.from(new Set(usedPasswords)));
     } catch (e) {
       statusEl.textContent = '\u274C ' + (e.message || e);
     }
@@ -16160,11 +16330,19 @@ if (jobId) {
       if (request.method === "GET" && !isComplete) {
         const job = env.BOT_KV ? await env.BOT_KV.get(kvKey, "json") : null;
         if (!job) return new Response(JSON.stringify({ error: "Job not found or expired" }), { status: 404, headers: { "Content-Type": "application/json" } });
-        return new Response(JSON.stringify(job), { headers: { "Content-Type": "application/json" } });
+        const learned = job.userId ? (await getLearnedPasswords(env.BOT_KV, job.userId)).map((p) => p.value) : [];
+        return new Response(JSON.stringify({ ...job, learnedPasswords: learned }), { headers: { "Content-Type": "application/json" } });
       }
       if (request.method === "POST" && isComplete) {
         const job = env.BOT_KV ? await env.BOT_KV.get(kvKey, "json") : null;
         const body = await request.json().catch(() => ({}));
+        if (job && job.userId && Array.isArray(body.usedPasswords)) {
+          for (const pw of body.usedPasswords) {
+            if (typeof pw === "string" && pw.trim()) {
+              await recordLearnedPassword(env.BOT_KV, job.userId, pw.trim());
+            }
+          }
+        }
         if (job && job.chatId && env.BOT_TOKEN) {
           const bot = new TelegramBot(env.BOT_TOKEN);
           const links = Array.isArray(body.links) ? body.links.map((l) => typeof l === "string" ? l : l?.link).filter(Boolean) : [];

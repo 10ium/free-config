@@ -2296,7 +2296,7 @@ var require_aes_js = __commonJS({
 });
 
 // src/index.js
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 
 // src/bot/telegram.js
 var TelegramBot = class {
@@ -2667,7 +2667,9 @@ var SessionManager = class {
     let limits = {
       maxSubsPerUser: ADMIN_CONFIG.DEFAULT_MAX_SUBS_PER_USER,
       subInactivityDays: ADMIN_CONFIG.DEFAULT_SUB_INACTIVITY_DAYS,
-      maxFileSizeMB: ADMIN_CONFIG.DEFAULT_MAX_FILE_SIZE_MB !== void 0 ? ADMIN_CONFIG.DEFAULT_MAX_FILE_SIZE_MB : 6
+      maxFileSizeMB: ADMIN_CONFIG.DEFAULT_MAX_FILE_SIZE_MB !== void 0 ? ADMIN_CONFIG.DEFAULT_MAX_FILE_SIZE_MB : 6,
+      decryptMode: "client"
+      // Default: 'client' (Mini App / user device) | 'worker'
     };
     if (this.kv) {
       try {
@@ -2676,6 +2678,7 @@ var SessionManager = class {
           if (val.maxSubsPerUser !== void 0) limits.maxSubsPerUser = Number(val.maxSubsPerUser);
           if (val.subInactivityDays !== void 0) limits.subInactivityDays = Number(val.subInactivityDays);
           if (val.maxFileSizeMB !== void 0) limits.maxFileSizeMB = Number(val.maxFileSizeMB);
+          if (val.decryptMode === "client" || val.decryptMode === "worker") limits.decryptMode = val.decryptMode;
         }
       } catch (e) {
         console.warn("KV getAdminLimits error:", e);
@@ -6509,8 +6512,319 @@ function decryptTlsTunnel(fileBytes, fileName = "TLS-Tunnel") {
   };
 }
 
-// src/parsers/ehi.js
+// src/core/sip.js
 import crypto8 from "node:crypto";
+var SIP_OUTER_KEY = Buffer.from([25, 46, 4, 8, 8, 4, 4, 9, 5, 89, 41, 89, 56, 95, 84, 23]);
+var SIP_VER8_KEY = Buffer.from("cambia_esto_por_tu_llave_de_32_b", "utf8");
+var SIP_FIELD_KEY = Buffer.from("$%23489/**", "utf8");
+var SIP_JAVA_MAGIC = Buffer.from([172, 237, 0, 5]);
+function decodeSipBase64(data) {
+  let text = Buffer.from(data).toString("utf8").replace(/^\uFEFF/, "").trim();
+  if (text.toLowerCase().startsWith("sip://")) text = text.slice(6);
+  text = text.replace(/[\s\v\f]+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  if (text.length % 4) text += "=".repeat(4 - text.length % 4);
+  const out = Buffer.from(text, "base64");
+  if (!out.length || out.length % 16 !== 0) {
+    throw new Error("\u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 \u06CC\u06A9 \u06A9\u0627\u0646\u062A\u06CC\u0646\u0631 \u0645\u0639\u062A\u0628\u0631 SocksIP (.sip) \u0646\u06CC\u0633\u062A.");
+  }
+  return out;
+}
+function decryptOuterEcb(buf) {
+  const dec = crypto8.createDecipheriv("aes-128-ecb", SIP_OUTER_KEY, null);
+  dec.setAutoPadding(true);
+  return Buffer.concat([dec.update(buf), dec.final()]);
+}
+function decryptVer8(payload) {
+  if (payload.length < 32) throw new Error("\u0633\u0627\u062E\u062A\u0627\u0631 VER8 \u0641\u0627\u06CC\u0644 .sip \u0646\u0627\u0642\u0635 \u0627\u0633\u062A.");
+  const nonce = payload.subarray(4, 16);
+  const sealed = payload.subarray(16);
+  const ct = sealed.subarray(0, sealed.length - 16);
+  const tag = sealed.subarray(sealed.length - 16);
+  const gcm = crypto8.createDecipheriv("aes-256-gcm", SIP_VER8_KEY, nonce);
+  gcm.setAuthTag(tag);
+  return Buffer.concat([gcm.update(ct), gcm.final()]);
+}
+function decryptOpenSslField(value) {
+  try {
+    const rec = Buffer.from(String(value).trim(), "base64");
+    if (rec.length < 32 || rec.subarray(0, 8).toString("ascii") !== "Salted__") return null;
+    const salt = rec.subarray(8, 16);
+    let material = Buffer.alloc(0);
+    let prev = Buffer.alloc(0);
+    while (material.length < 48) {
+      prev = crypto8.createHash("md5").update(prev).update(SIP_FIELD_KEY).update(salt).digest();
+      material = Buffer.concat([material, prev]);
+    }
+    const ct = rec.subarray(16);
+    if (ct.length % 16 !== 0) return null;
+    const dec = crypto8.createDecipheriv("aes-256-cbc", material.subarray(0, 32), material.subarray(32, 48));
+    dec.setAutoPadding(true);
+    const plain = Buffer.concat([dec.update(ct), dec.final()]).toString("utf8");
+    return plain;
+  } catch {
+    return null;
+  }
+}
+function decodeModifiedUtf8(buf) {
+  return buf.toString("utf8");
+}
+var JavaStreamReader = class {
+  constructor(buf) {
+    this.data = buf;
+    this.pos = 0;
+    this.handles = [];
+  }
+  take(n) {
+    if (n < 0 || this.pos + n > this.data.length) throw new Error("unexpected end of Java stream");
+    const out = this.data.subarray(this.pos, this.pos + n);
+    this.pos += n;
+    return out;
+  }
+  u1() {
+    return this.take(1)[0];
+  }
+  u2() {
+    return this.take(2).readUInt16BE(0);
+  }
+  u4() {
+    return this.take(4).readUInt32BE(0);
+  }
+  u8() {
+    return Number(this.take(8).readBigUInt64BE(0));
+  }
+  str() {
+    return decodeModifiedUtf8(this.take(this.u2()));
+  }
+  longStr() {
+    const n = this.u8();
+    if (n > this.data.length) throw new Error("Java string too long");
+    return decodeModifiedUtf8(this.take(n));
+  }
+  peek() {
+    if (this.pos >= this.data.length) throw new Error("unexpected end of Java stream");
+    return this.data[this.pos];
+  }
+  add(v) {
+    this.handles.push(v);
+    return v;
+  }
+  ref() {
+    const idx = this.u4() - 8257536;
+    if (idx < 0 || idx >= this.handles.length) throw new Error("invalid Java reference");
+    return this.handles[idx];
+  }
+  content() {
+    const tag = this.u1();
+    if (tag === 112) return null;
+    if (tag === 113) return this.ref();
+    if (tag === 115) {
+      const desc = this.desc();
+      if (!desc) throw new Error("null object class");
+      const obj = { __class: desc.name, fields: {} };
+      this.add(obj);
+      this.classData(desc, obj);
+      return obj;
+    }
+    if (tag === 116) return this.add(this.str());
+    if (tag === 124) return this.add(this.longStr());
+    if (tag === 117) {
+      const desc = this.desc();
+      if (!desc || desc.name.length < 2) throw new Error("invalid Java array");
+      const count = this.u4();
+      if (count > this.data.length) throw new Error("invalid Java array count");
+      const arr = new Array(count);
+      this.add(arr);
+      const kind = desc.name[1];
+      const prim = "BZCSIJFD".includes(kind);
+      for (let i2 = 0; i2 < count; i2++) arr[i2] = prim ? this.value(kind) : this.content();
+      return arr;
+    }
+    if (tag === 119) return Array.from(this.take(this.u1()));
+    if (tag === 122) return Array.from(this.take(this.u4()));
+    if (tag === 120) return null;
+    if (tag === 121) {
+      this.handles = [];
+      return this.content();
+    }
+    if (tag === 126) {
+      const desc = this.desc();
+      const idx = this.handles.length;
+      this.handles.push(null);
+      const en = { __class: desc?.name || "", enum: this.content() };
+      this.handles[idx] = en;
+      return en;
+    }
+    throw new Error(`unsupported Java token 0x${tag.toString(16)}`);
+  }
+  desc() {
+    const tag = this.u1();
+    if (tag === 112) return null;
+    if (tag === 113) return this.ref();
+    if (tag !== 114) throw new Error(`expected class descriptor, got 0x${tag.toString(16)}`);
+    const d = { name: this.str(), fields: [], super: null };
+    this.take(8);
+    this.add(d);
+    this.u1();
+    const count = this.u2();
+    for (let i2 = 0; i2 < count; i2++) {
+      const kindByte = this.u1();
+      const kind = String.fromCharCode(kindByte);
+      const name = this.str();
+      let typ = "";
+      if (kind === "L" || kind === "[") typ = String(this.content() || "");
+      d.fields.push({ name, kind, typ });
+    }
+    while (this.peek() !== 120) this.content();
+    this.pos++;
+    d.super = this.desc();
+    return d;
+  }
+  classData(desc, obj) {
+    if (!desc) return;
+    this.classData(desc.super, obj);
+    for (const f of desc.fields) obj.fields[f.name] = this.value(f.kind);
+  }
+  value(kind) {
+    if (kind === "B") return this.take(1).readInt8(0);
+    if (kind === "Z") return this.u1() !== 0;
+    if (kind === "C") return this.u2();
+    if (kind === "S") return this.take(2).readInt16BE(0);
+    if (kind === "I") return this.take(4).readInt32BE(0);
+    if (kind === "J") return this.take(8).readBigInt64BE(0).toString();
+    if (kind === "F") return this.take(4).readFloatBE(0);
+    if (kind === "D") return this.take(8).readDoubleBE(0);
+    if (kind === "L" || kind === "[") return this.content();
+    throw new Error(`unsupported Java field type ${kind}`);
+  }
+};
+function unwrapJavaVal(v) {
+  if (v && typeof v === "object" && v.__class && v.fields) {
+    if (["java.lang.Long", "java.lang.Integer", "java.lang.Short", "java.lang.Byte", "java.lang.Boolean", "java.lang.String"].includes(v.__class)) {
+      if ("value" in v.fields) return v.fields.value;
+    }
+  }
+  return v;
+}
+function isSipBuffer(fileBytes) {
+  try {
+    const t = Buffer.from(fileBytes).toString("utf8").replace(/^\uFEFF/, "").trim();
+    return t.toLowerCase().startsWith("sip://");
+  } catch {
+    return false;
+  }
+}
+function decryptSip(fileBytes, fileName = "SocksIP") {
+  const b64Buf = decodeSipBase64(fileBytes);
+  let outer;
+  try {
+    outer = decryptOuterEcb(b64Buf);
+  } catch {
+    throw new Error("\u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0644\u0627\u06CC\u0647 \u0628\u06CC\u0631\u0648\u0646\u06CC \u0641\u0627\u06CC\u0644 SocksIP (.sip) \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F.");
+  }
+  let container = "legacy";
+  let inner = outer;
+  const head = outer.subarray(0, 4).toString("latin1");
+  if (head === "VER8") {
+    container = "VER8";
+    inner = decryptVer8(outer);
+  } else if (head === "VER2" || head === "VER5" || head === "VER7") {
+    throw new Error(`\u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 SocksIP (.sip) \u0627\u0632 \u0646\u0633\u062E\u0647 \u0642\u062F\u06CC\u0645\u06CC ${head} (CAST5/Salsa20) \u0627\u0633\u062A\u0641\u0627\u062F\u0647 \u0645\u06CC\u200C\u06A9\u0646\u062F \u06A9\u0647 \u0641\u0639\u0644\u0627\u064B \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u062F.`);
+  } else if (!outer.subarray(0, 4).equals(SIP_JAVA_MAGIC)) {
+    throw new Error("\u0641\u0631\u0645\u062A \u062F\u0627\u062E\u0644\u06CC \u0641\u0627\u06CC\u0644 SocksIP (.sip) \u0646\u0627\u0634\u0646\u0627\u062E\u062A\u0647 \u0627\u0633\u062A.");
+  }
+  if (!inner.subarray(0, 4).equals(SIP_JAVA_MAGIC)) {
+    throw new Error("\u0633\u0627\u062E\u062A\u0627\u0631 Java Serialization \u062F\u0631\u0648\u0646 \u0641\u0627\u06CC\u0644 .sip \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+  }
+  const reader = new JavaStreamReader(inner.subarray(4));
+  const top = reader.content();
+  if (!top || !top.fields) {
+    throw new Error("\u0627\u0637\u0644\u0627\u0639\u0627\u062A \u067E\u0631\u0648\u0641\u0627\u06CC\u0644 \u062F\u0631\u0648\u0646 \u0641\u0627\u06CC\u0644 .sip \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  const raw = {};
+  for (const [k, v] of Object.entries(top.fields)) {
+    raw[k] = unwrapJavaVal(v);
+  }
+  if (raw.Fpassword && typeof raw.Fpassword === "string") {
+    const decPass = decryptOpenSslField(raw.Fpassword);
+    if (decPass !== null) raw.FpasswordDecrypted = decPass;
+  }
+  const fields = { Container: container, Class: top.__class || "" };
+  if (raw.expireFile && Number(raw.expireFile) > 0) {
+    fields.Expires = new Date(Number(raw.expireFile)).toISOString();
+  }
+  if (raw.LockwithHWID && raw.HWID) fields.DeviceLock = String(raw.HWID);
+  if (raw.Fserver) fields.Server = String(raw.Fserver);
+  if (raw.SSHServer) fields.SSHServer = String(raw.SSHServer);
+  if (raw.CustomServerUDP) fields.UDPServer = String(raw.CustomServerUDP);
+  if (raw.SNIPayload || raw.Fsni) fields.SNI = String(raw.SNIPayload || raw.Fsni);
+  if (raw.SSHPayload || raw.Payload || raw.Fpayload) fields.Payload = String(raw.SSHPayload || raw.Payload || raw.Fpayload);
+  if (raw.Mensaje || raw.Fnota) fields.Note = String(raw.Mensaje || raw.Fnota);
+  const profiles = [];
+  const baseName = fileName.replace(/\.sip$/i, "").trim() || "SocksIP";
+  const parseHostPort = (val, fallbackPort = 443) => {
+    const s = String(val || "").trim();
+    if (!s || s === "null") return null;
+    if (s.includes(":") && !s.startsWith("[")) {
+      const idx = s.lastIndexOf(":");
+      const h = s.slice(0, idx).trim();
+      const p = parseInt(s.slice(idx + 1).trim(), 10);
+      return h ? { host: h, port: !isNaN(p) && p > 0 && p <= 65535 ? p : fallbackPort } : null;
+    }
+    return { host: s, port: fallbackPort };
+  };
+  const mainHp = parseHostPort(raw.Fserver || raw.Server || raw.Fip || raw.Fhost, parseInt(raw.Fport || "443", 10) || 443);
+  if (mainHp) {
+    profiles.push({
+      type: "ssh",
+      protocol: "ssh",
+      name: `${baseName}-SIP`,
+      server: mainHp.host,
+      serverPort: mainHp.port,
+      username: String(raw.Fuser || raw.Fusername || "socksip").trim() || "socksip",
+      password: String(raw.FpasswordDecrypted || raw.Fpassword || "").trim(),
+      sni: String(raw.SNIPayload || raw.Fsni || ""),
+      payload: String(raw.Payload || raw.Fpayload || "")
+    });
+  }
+  const sshHp = parseHostPort(raw.SSHServer, 22);
+  if (sshHp && (!mainHp || sshHp.host !== mainHp.host || sshHp.port !== mainHp.port)) {
+    profiles.push({
+      type: "ssh",
+      protocol: "ssh",
+      name: `${baseName}-SSH`,
+      server: sshHp.host,
+      serverPort: sshHp.port,
+      username: String(raw.SSHUsername || "root").trim() || "root",
+      password: String(raw.SSHPassword || "").trim(),
+      sni: String(raw.SNIPayload || ""),
+      payload: String(raw.SSHPayload || raw.Payload || "")
+    });
+  }
+  const udpHp = parseHostPort(raw.CustomServerUDP, parseInt(raw.remotePortUDP || "5300", 10) || 5300);
+  if (udpHp && (!mainHp || udpHp.host !== mainHp.host || udpHp.port !== mainHp.port)) {
+    profiles.push({
+      type: "ssh",
+      protocol: "ssh",
+      name: `${baseName}-UDP`,
+      server: udpHp.host,
+      serverPort: udpHp.port,
+      username: String(raw.CustomUSernameUDP || "").trim() || "udp",
+      password: String(raw.CustomPasswordUDP || "").trim(),
+      sni: String(raw.SNIPayload || ""),
+      payload: String(raw.Payload || "")
+    });
+  }
+  return {
+    type: "sip",
+    name: baseName,
+    fields,
+    rawFields: raw,
+    profiles
+  };
+}
+
+// src/parsers/ehi.js
+import crypto9 from "node:crypto";
 var L1_KEY2 = Buffer.from("7e1210f7aab956f7a668bda6e57feddb7f84ad840aef8d27b1b969959be3ab6c", "hex");
 var L2_KEY2 = Buffer.from("b2bc617c32d8b9eb1943a5ffa8051eea", "hex");
 var XXTEA_KEY_STR = "null=V5kU5+FFrY\0";
@@ -6529,7 +6843,7 @@ var STD_BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 var MESSAGE_XOR_KEY = Buffer.from("EHIMSG", "ascii");
 function decryptAesCbcNoPad(ciphertext, key, iv) {
   try {
-    const cipher = crypto8.createDecipheriv(key.length === 32 ? "aes-256-cbc" : "aes-128-cbc", key, iv);
+    const cipher = crypto9.createDecipheriv(key.length === 32 ? "aes-256-cbc" : "aes-128-cbc", key, iv);
     cipher.setAutoPadding(false);
     return Buffer.concat([cipher.update(ciphertext), cipher.final()]);
   } catch {
@@ -11201,12 +11515,14 @@ var Messages = {
     const maxSubsStr = limits.maxSubsPerUser === 0 ? "\u26D4 \u06A9\u0627\u0645\u0644\u0627\u064B \u063A\u06CC\u0631\u0641\u0639\u0627\u0644 (\u0647\u06CC\u0686 \u06A9\u0627\u0631\u0628\u0631\u06CC \u0646\u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u062F \u0644\u06CC\u0646\u06A9 \u0628\u0633\u0627\u0632\u062F)" : limits.maxSubsPerUser === -1 ? "\u267E \u0646\u0627\u0645\u062D\u062F\u0648\u062F (\u0628\u062F\u0648\u0646 \u0633\u0642\u0641)" : `${limits.maxSubsPerUser} \u0639\u062F\u062F \u0628\u0647 \u0627\u0632\u0627\u06CC \u0647\u0631 \u06A9\u0627\u0631\u0628\u0631`;
     const expiryStr = limits.subInactivityDays <= 0 ? "\u267E \u062F\u0627\u0626\u0645\u06CC (\u0628\u062F\u0648\u0646 \u0627\u0646\u0642\u0636\u0627\u06CC \u0632\u0645\u0627\u0646\u06CC)" : `${limits.subInactivityDays} \u0631\u0648\u0632 \u0639\u062F\u0645 \u0627\u062A\u0635\u0627\u0644`;
     const maxFileSizeStr = limits.maxFileSizeMB === void 0 || limits.maxFileSizeMB === null || limits.maxFileSizeMB <= 0 || limits.maxFileSizeMB === -1 ? "\u267E \u0646\u0627\u0645\u062D\u062F\u0648\u062F (\u0628\u062F\u0648\u0646 \u0633\u0642\u0641)" : `${limits.maxFileSizeMB} \u0645\u06AF\u0627\u0628\u0627\u06CC\u062A`;
+    const modeStr = (limits.decryptMode || "client") === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631 (\u0645\u06CC\u0646\u06CC\u200C\u0627\u067E \u2014 \u067E\u06CC\u0634\u200C\u0641\u0631\u0636)" : "\u2601\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u06A9\u0644\u0627\u062F\u0641\u0644\u0631 \u0648\u0631\u06A9\u0631";
     return `\u{1F451} <b>\u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A \u0631\u0628\u0627\u062A (\u062A\u0646\u0638\u06CC\u0645 \u0645\u062D\u062F\u0648\u062F\u06CC\u062A\u200C\u0647\u0627\u06CC \u06A9\u0644\u06CC \u0633\u0631\u0648\u0631)</b>
 
 \u062A\u0646\u0638\u06CC\u0645\u0627\u062A \u062C\u0627\u0631\u06CC \u0627\u0639\u0645\u0627\u0644\u200C\u0634\u062F\u0647 \u0628\u0631 \u06A9\u0644 \u0633\u06CC\u0633\u062A\u0645:
 \u25AB\uFE0F <b>\u0633\u0642\u0641 \u062A\u0639\u062F\u0627\u062F \u0644\u06CC\u0646\u06A9 \u0627\u0634\u062A\u0631\u0627\u06A9 \u0647\u0631 \u06A9\u0627\u0631\u0628\u0631:</b> ${maxSubsStr}
 \u25AB\uFE0F <b>\u0645\u062F\u062A \u0627\u0639\u062A\u0628\u0627\u0631 \u0644\u06CC\u0646\u06A9\u200C\u0647\u0627\u06CC \u063A\u06CC\u0631\u0641\u0639\u0627\u0644:</b> ${expiryStr}
 \u25AB\uFE0F <b>\u0633\u0642\u0641 \u0645\u062C\u0627\u0632 \u062D\u062C\u0645 \u0641\u0627\u06CC\u0644\u200C\u0647\u0627\u06CC \u0622\u067E\u0644\u0648\u062F (\u06A9\u0627\u0646\u0641\u06CC\u06AF):</b> ${maxFileSizeStr}
+\u25AB\uFE0F <b>\u0645\u062D\u0644 \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC\u200C\u0647\u0627\u06CC \u0633\u0646\u06AF\u06CC\u0646:</b> ${modeStr}
 
 <i>\u062C\u0647\u062A \u062A\u063A\u06CC\u06CC\u0631 \u0647\u0631 \u06CC\u06A9 \u0627\u0632 \u0645\u062D\u062F\u0648\u062F\u06CC\u062A\u200C\u0647\u0627\u060C \u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0645\u0631\u0628\u0648\u0637\u0647 \u06A9\u0644\u06CC\u06A9 \u06A9\u0646\u06CC\u062F:</i>`;
   },
@@ -11600,10 +11916,11 @@ var Keyboards = {
     ]);
     return { inline_keyboard: rows };
   },
-  adminPanelMenu: (limits = { maxSubsPerUser: 3, subInactivityDays: 7, maxFileSizeMB: 6 }) => {
+  adminPanelMenu: (limits = { maxSubsPerUser: 3, subInactivityDays: 7, maxFileSizeMB: 6, decryptMode: "client" }) => {
     const maxSubsStr = limits.maxSubsPerUser === 0 ? "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644 (\u06F0) \u26D4" : limits.maxSubsPerUser === -1 ? "\u0646\u0627\u0645\u062D\u062F\u0648\u062F \u267E" : `${limits.maxSubsPerUser} \u0639\u062F\u062F`;
     const expiryStr = limits.subInactivityDays <= 0 ? "\u062F\u0627\u0626\u0645\u06CC (\u0628\u062F\u0648\u0646 \u0627\u0646\u0642\u0636\u0627) \u267E" : `${limits.subInactivityDays} \u0631\u0648\u0632`;
     const maxFileSizeStr = limits.maxFileSizeMB === void 0 || limits.maxFileSizeMB === null || limits.maxFileSizeMB <= 0 || limits.maxFileSizeMB === -1 ? "\u0646\u0627\u0645\u062D\u062F\u0648\u062F \u267E" : `${limits.maxFileSizeMB} \u0645\u06AF\u0627\u0628\u0627\u06CC\u062A`;
+    const modeBtnStr = (limits.decryptMode || "client") === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631 (\u0645\u06CC\u0646\u06CC\u200C\u0627\u067E)" : "\u2601\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u0648\u0631\u06A9\u0631";
     return {
       inline_keyboard: [
         [
@@ -11614,6 +11931,9 @@ var Keyboards = {
         ],
         [
           { text: `\u{1F4E6} \u0633\u0642\u0641 \u062D\u062C\u0645 \u0641\u0627\u06CC\u0644 \u06A9\u0627\u0646\u0641\u06CC\u06AF: ${maxFileSizeStr}`, callback_data: "admin_set_max_file_size" }
+        ],
+        [
+          { text: `\u2699\uFE0F \u062D\u0627\u0644\u062A \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC: ${modeBtnStr}`, callback_data: "admin_toggle_decrypt_mode" }
         ],
         [
           { text: "\u{1F519} \u0628\u0633\u062A\u0646 \u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A", callback_data: "admin_close" }
@@ -12582,6 +12902,8 @@ async function processFileDecryption(fileBytes, fileName, password = "", options
     result = { type: "zsx", name: dec.fields?.Name || fileName.replace(/\.zsx$/i, ""), fields: dec.fields, profiles };
   } else if (name.endsWith(".tls")) {
     result = decryptTlsTunnel(fileBytes, fileName);
+  } else if (name.endsWith(".sip") || isSipBuffer(fileBytes)) {
+    result = decryptSip(fileBytes, fileName);
   } else {
     const text = Buffer.from(fileBytes).toString("utf8");
     const trimmed = text.trim();
@@ -12948,6 +13270,21 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       await bot.answerCallbackQuery(cq.id);
       const limits = await sessionMgr.getAdminLimits();
       await bot.sendMessage(chatId2, Messages.promptAdminMaxFileSize(limits.maxFileSizeMB !== void 0 ? limits.maxFileSizeMB : 6));
+      return;
+    }
+    if (data === "admin_toggle_decrypt_mode") {
+      if (!await sessionMgr.isAdmin(userId2)) {
+        await bot.answerCallbackQuery(cq.id, { text: "\u26D4 \u0634\u0645\u0627 \u0628\u0647 \u0628\u062E\u0634 \u0645\u062F\u06CC\u0631\u06CC\u062A \u062F\u0633\u062A\u0631\u0633\u06CC \u0646\u062F\u0627\u0631\u06CC\u062F.", showAlert: true });
+        return;
+      }
+      const limits = await sessionMgr.getAdminLimits();
+      const nextMode = (limits.decryptMode || "client") === "client" ? "worker" : "client";
+      const updated = await sessionMgr.saveAdminLimits({ decryptMode: nextMode });
+      const label = nextMode === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631 (\u0645\u06CC\u0646\u06CC\u200C\u0627\u067E)" : "\u2601\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u0648\u0631\u06A9\u0631";
+      await bot.answerCallbackQuery(cq.id, { text: `\u062D\u0627\u0644\u062A \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u062A\u063A\u06CC\u06CC\u0631 \u06A9\u0631\u062F \u0628\u0647: ${label}` });
+      await bot.editMessageText(chatId2, msgId, Messages.adminPanel(updated), {
+        replyMarkup: Keyboards.adminPanelMenu(updated)
+      });
       return;
     }
     if (data === "admin_close") {
@@ -15541,7 +15878,7 @@ var MEM_PROCESSED_UPDATES = /* @__PURE__ */ new Set();
 function deriveWebhookSecret(token, env = {}) {
   if (env?.WEBHOOK_SECRET) return String(env.WEBHOOK_SECRET);
   if (!token) return "";
-  return crypto9.createHash("sha256").update(`${token}:cf_decryptor_wh`).digest("hex").slice(0, 32);
+  return crypto10.createHash("sha256").update(`${token}:cf_decryptor_wh`).digest("hex").slice(0, 32);
 }
 var index_default = {
   async fetch(request, env, ctx) {
@@ -15555,6 +15892,114 @@ var index_default = {
       return new Response(JSON.stringify({ status: "ok", time: (/* @__PURE__ */ new Date()).toISOString() }), {
         headers: { "Content-Type": "application/json" }
       });
+    }
+    if (request.method === "GET" && url.pathname === "/decrypt-app") {
+      const jobId = url.searchParams.get("job") || "";
+      const modeRes = await new SessionManager(env.BOT_KV).getAdminLimits();
+      const html = `<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>\u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0633\u0631\u06CC\u0639 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:20px;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:20px;max-width:420px;width:100%;text-align:center}
+  .btn{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:15px;cursor:pointer;width:100%;margin-top:12px}
+  .muted{color:#94a3b8;font-size:13px}
+  input[type=file]{width:100%;margin-top:12px;padding:10px;border-radius:10px;background:#0f172a;color:#e2e8f0;border:1px dashed #475569;box-sizing:border-box}
+  pre{background:#0f172a;padding:10px;border-radius:10px;text-align:left;direction:ltr;overflow:auto;max-height:200px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="card">
+  <h3>\u{1F4F1} \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627</h3>
+  <p class="muted" id="status">\u062D\u0627\u0644\u062A \u0641\u0639\u0627\u0644: ${modeRes.decryptMode === "client" ? "\u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631 (\u067E\u06CC\u0634\u200C\u0641\u0631\u0636)" : "\u0648\u0631\u06A9\u0631 \u06A9\u0644\u0627\u062F\u0641\u0644\u0631"}</p>
+  <div id="picker">
+    <input type="file" id="fileInput">
+    <button class="btn" id="runBtn">\u0634\u0631\u0648\u0639 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0648 \u0627\u0631\u0633\u0627\u0644 \u0628\u0647 \u0631\u0628\u0627\u062A</button>
+  </div>
+  <pre id="out" style="display:none"></pre>
+</div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+const jobId = ${JSON.stringify(jobId)};
+const statusEl = document.getElementById('status');
+const outEl = document.getElementById('out');
+async function runJob(file) {
+  try {
+    statusEl.textContent = '\u062F\u0631 \u062D\u0627\u0644 \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627...';
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/decrypt', { method: 'POST', body: fd });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || '\u062E\u0637\u0627 \u062F\u0631 \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC');
+    if (jobId) {
+      await fetch('/api/decrypt-job/' + encodeURIComponent(jobId) + '/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ok: true, count: (data.xrayLinks || []).length, links: data.xrayLinks || [], fileName: file.name })
+      });
+    }
+    statusEl.textContent = '\u2705 \u0627\u0646\u062C\u0627\u0645 \u0634\u062F! \u062E\u0631\u0648\u062C\u06CC \u0628\u0647 \u0686\u062A \u0631\u0628\u0627\u062A \u0627\u0631\u0633\u0627\u0644 \u0634\u062F.';
+    outEl.style.display = 'block';
+    outEl.textContent = (data.xrayLinks || []).slice(0, 10).map(l => l.link || l).join('\\n') || 'Done';
+    if (tg) setTimeout(() => tg.close(), 700);
+  } catch (err) {
+    statusEl.textContent = '\u274C ' + (err.message || err);
+  }
+}
+document.getElementById('runBtn').addEventListener('click', () => {
+  const f = document.getElementById('fileInput').files[0];
+  if (!f) { statusEl.textContent = '\u0644\u0637\u0641\u0627\u064B \u0627\u0628\u062A\u062F\u0627 \u06CC\u06A9 \u0641\u0627\u06CC\u0644 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.'; return; }
+  runJob(f);
+});
+if (jobId) {
+  fetch('/api/decrypt-job/' + encodeURIComponent(jobId)).then(r => r.json()).then(meta => {
+    if (meta && meta.fileName) statusEl.textContent = '\u0641\u0627\u06CC\u0644 \u0622\u0645\u0627\u062F\u0647: ' + meta.fileName;
+  }).catch(() => {});
+}
+</script>
+</body>
+</html>`;
+      return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    }
+    if (url.pathname.startsWith("/api/decrypt-job/")) {
+      const rest = url.pathname.slice("/api/decrypt-job/".length);
+      const isComplete = rest.endsWith("/complete");
+      const jobId = (isComplete ? rest.slice(0, -"/complete".length) : rest).replace(/[^a-zA-Z0-9_-]/g, "");
+      const kvKey = `djob:${jobId}`;
+      if (!jobId) {
+        return new Response(JSON.stringify({ error: "Invalid job id" }), { status: 400, headers: { "Content-Type": "application/json" } });
+      }
+      if (request.method === "GET" && !isComplete) {
+        const job = env.BOT_KV ? await env.BOT_KV.get(kvKey, "json") : null;
+        if (!job) return new Response(JSON.stringify({ error: "Job not found or expired" }), { status: 404, headers: { "Content-Type": "application/json" } });
+        return new Response(JSON.stringify(job), { headers: { "Content-Type": "application/json" } });
+      }
+      if (request.method === "POST" && isComplete) {
+        const job = env.BOT_KV ? await env.BOT_KV.get(kvKey, "json") : null;
+        const body = await request.json().catch(() => ({}));
+        if (job && job.chatId && env.BOT_TOKEN) {
+          const bot = new TelegramBot(env.BOT_TOKEN);
+          const links = Array.isArray(body.links) ? body.links.map((l) => typeof l === "string" ? l : l?.link).filter(Boolean) : [];
+          if (links.length > 0) {
+            const preview = links.slice(0, 15).join("\n");
+            await bot.sendMessage(job.chatId, `\u2705 <b>\u0646\u062A\u06CC\u062C\u0647 \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627 (${links.length} \u06A9\u0627\u0646\u0641\u06CC\u06AF):</b>
+
+<code>${preview}</code>`).catch(() => {
+            });
+          } else {
+            await bot.sendMessage(job.chatId, `\u2139\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0641\u0627\u06CC\u0644 \u0631\u0648\u06CC \u062F\u0633\u062A\u06AF\u0627\u0647 \u0634\u0645\u0627 \u0627\u0646\u062C\u0627\u0645 \u0634\u062F (${body.fileName || "file"}).`).catch(() => {
+            });
+          }
+        }
+        if (env.BOT_KV) await env.BOT_KV.delete(kvKey).catch(() => {
+        });
+        return new Response(JSON.stringify({ ok: true }), { headers: { "Content-Type": "application/json" } });
+      }
     }
     if (request.method === "POST" && url.pathname === "/api/decrypt") {
       try {

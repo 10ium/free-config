@@ -11920,7 +11920,7 @@ var Keyboards = {
     const maxSubsStr = limits.maxSubsPerUser === 0 ? "\u063A\u06CC\u0631\u0641\u0639\u0627\u0644 (\u06F0) \u26D4" : limits.maxSubsPerUser === -1 ? "\u0646\u0627\u0645\u062D\u062F\u0648\u062F \u267E" : `${limits.maxSubsPerUser} \u0639\u062F\u062F`;
     const expiryStr = limits.subInactivityDays <= 0 ? "\u062F\u0627\u0626\u0645\u06CC (\u0628\u062F\u0648\u0646 \u0627\u0646\u0642\u0636\u0627) \u267E" : `${limits.subInactivityDays} \u0631\u0648\u0632`;
     const maxFileSizeStr = limits.maxFileSizeMB === void 0 || limits.maxFileSizeMB === null || limits.maxFileSizeMB <= 0 || limits.maxFileSizeMB === -1 ? "\u0646\u0627\u0645\u062D\u062F\u0648\u062F \u267E" : `${limits.maxFileSizeMB} \u0645\u06AF\u0627\u0628\u0627\u06CC\u062A`;
-    const modeBtnStr = (limits.decryptMode || "client") === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631 (\u0645\u06CC\u0646\u06CC\u200C\u0627\u067E)" : "\u2601\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u0648\u0631\u06A9\u0631";
+    const modeBtnStr = (limits.decryptMode || "client") === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631" : "\u2601\uFE0F \u0648\u0631\u06A9\u0631";
     return {
       inline_keyboard: [
         [
@@ -11933,7 +11933,7 @@ var Keyboards = {
           { text: `\u{1F4E6} \u0633\u0642\u0641 \u062D\u062C\u0645 \u0641\u0627\u06CC\u0644 \u06A9\u0627\u0646\u0641\u06CC\u06AF: ${maxFileSizeStr}`, callback_data: "admin_set_max_file_size" }
         ],
         [
-          { text: `\u2699\uFE0F \u062D\u0627\u0644\u062A \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC: ${modeBtnStr}`, callback_data: "admin_toggle_decrypt_mode" }
+          { text: `\u2699\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634: ${modeBtnStr}`, callback_data: "admin_toggle_decrypt_mode" }
         ],
         [
           { text: "\u{1F519} \u0628\u0633\u062A\u0646 \u067E\u0646\u0644 \u0645\u062F\u06CC\u0631\u06CC\u062A", callback_data: "admin_close" }
@@ -13280,8 +13280,8 @@ async function handleUpdate(update, bot, sessionMgr, env, subMgr) {
       const limits = await sessionMgr.getAdminLimits();
       const nextMode = (limits.decryptMode || "client") === "client" ? "worker" : "client";
       const updated = await sessionMgr.saveAdminLimits({ decryptMode: nextMode });
-      const label = nextMode === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631 (\u0645\u06CC\u0646\u06CC\u200C\u0627\u067E)" : "\u2601\uFE0F \u067E\u0631\u062F\u0627\u0632\u0634 \u0631\u0648\u06CC \u0648\u0631\u06A9\u0631";
-      await bot.answerCallbackQuery(cq.id, { text: `\u062D\u0627\u0644\u062A \u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u062A\u063A\u06CC\u06CC\u0631 \u06A9\u0631\u062F \u0628\u0647: ${label}` });
+      const label = nextMode === "client" ? "\u{1F4F1} \u062F\u0633\u062A\u06AF\u0627\u0647 \u06A9\u0627\u0631\u0628\u0631" : "\u2601\uFE0F \u0648\u0631\u06A9\u0631";
+      await bot.answerCallbackQuery(cq.id, { text: `\u067E\u0631\u062F\u0627\u0632\u0634: ${label}` });
       await bot.editMessageText(chatId2, msgId, Messages.adminPanel(updated), {
         replyMarkup: Keyboards.adminPanelMenu(updated)
       });

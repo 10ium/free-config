@@ -2965,7 +2965,9 @@ function formatProxyYaml(p) {
       }
     }
     if (tls && sni) lines.push(`    servername: "${sni}"`);
-    const vlessFp = p.fingerprint && String(p.fingerprint).trim() ? String(p.fingerprint).trim() : (p.reality || p.security === "reality" ? "chrome" : "");
+    const validUtlsSet = new Set(["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"]);
+    const rawVlessFp = String(p.fingerprint || "").toLowerCase().trim();
+    const vlessFp = validUtlsSet.has(rawVlessFp) ? rawVlessFp : ((rawVlessFp || p.reality || p.security === "reality") ? "chrome" : "");
     if (vlessFp) lines.push(`    client-fingerprint: ${vlessFp}`);
     if (tls && p.alpn && !(p.reality || p.security === "reality")) {
       const alpnArr = Array.isArray(p.alpn) ? p.alpn : String(p.alpn).split(",").map((a) => a.trim()).filter(Boolean);
@@ -3047,7 +3049,11 @@ function formatProxyYaml(p) {
     lines.push(`    udp: true`);
     if (vmessTls && sni) lines.push(`    servername: "${sni}"`);
     if (vmessTls && (p.skipCertVerify || p.insecure)) lines.push(`    skip-cert-verify: true`);
-    if (vmessTls && p.fingerprint && String(p.fingerprint).trim()) lines.push(`    client-fingerprint: ${p.fingerprint}`);
+    if (vmessTls && p.fingerprint && String(p.fingerprint).trim()) {
+      const vmFp = String(p.fingerprint).toLowerCase().trim();
+      const safeVmFp = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"].includes(vmFp) ? vmFp : "chrome";
+      lines.push(`    client-fingerprint: ${safeVmFp}`);
+    }
     if (vmessTls && p.alpn) {
       const alpnArr = Array.isArray(p.alpn) ? p.alpn : String(p.alpn).split(",").map((a) => a.trim()).filter(Boolean);
       if (alpnArr.length) {
@@ -3105,7 +3111,11 @@ function formatProxyYaml(p) {
     lines.push(`    udp: true`);
     if (sni) lines.push(`    sni: "${sni}"`);
     if (p.skipCertVerify || p.insecure) lines.push(`    skip-cert-verify: true`);
-    if (p.fingerprint && String(p.fingerprint).trim()) lines.push(`    client-fingerprint: ${p.fingerprint}`);
+    if (p.fingerprint && String(p.fingerprint).trim()) {
+      const trFp = String(p.fingerprint).toLowerCase().trim();
+      const safeTrFp = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"].includes(trFp) ? trFp : "chrome";
+      lines.push(`    client-fingerprint: ${safeTrFp}`);
+    }
     if (p.alpn) {
       const alpnArr = Array.isArray(p.alpn) ? p.alpn : String(p.alpn).split(",").map((a) => a.trim()).filter(Boolean);
       if (alpnArr.length) {
@@ -3313,7 +3323,11 @@ function formatProxyYaml(p) {
   } else if (proto === "anytls") {
     lines.push(`    password: ${JSON.stringify(String(p.password || ""))}`);
     if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
-    if (p.fingerprint) lines.push(`    client-fingerprint: ${p.fingerprint}`);
+    if (p.fingerprint) {
+      const atFp = String(p.fingerprint).toLowerCase().trim();
+      const safeAtFp = ["chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized"].includes(atFp) ? atFp : "chrome";
+      lines.push(`    client-fingerprint: ${safeAtFp}`);
+    }
     if (p.skipCertVerify || p.insecure) lines.push(`    skip-cert-verify: true`);
     if (Array.isArray(p.alpn) && p.alpn.length) {
       lines.push(`    alpn:`);

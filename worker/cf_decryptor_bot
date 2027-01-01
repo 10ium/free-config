@@ -2296,7 +2296,7 @@ var require_aes_js = __commonJS({
 });
 
 // src/index.js
-import crypto6 from "node:crypto";
+import crypto9 from "node:crypto";
 
 // src/bot/telegram.js
 var TelegramBot = class {
@@ -6100,8 +6100,417 @@ function decryptSsc(rawInput, fileName = "SSC") {
   };
 }
 
-// src/parsers/ehi.js
+// src/core/v2box.js
 import crypto5 from "node:crypto";
+var V2BOX_MAGIC = "v2box_export";
+var V2BOX_STATIC_KEY = Buffer.from("V2BoxEncryptionKey2026_Secret!#%", "utf8");
+var V2BOX_NONCE_SIZE = 12;
+var V2BOX_TAG_SIZE = 16;
+function decodeB64Flexible(value) {
+  const clean = String(value || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  const pad = clean.length % 4 ? "=".repeat(4 - clean.length % 4) : "";
+  return Buffer.from(clean + pad, "base64");
+}
+function isV2BoxLockedLink(input) {
+  const t = String(input || "").trim().toLowerCase();
+  return t.startsWith("v2box://locked=");
+}
+function isV2BoxExportBuffer(fileBytes) {
+  try {
+    const text = Buffer.from(fileBytes).toString("utf8").trim();
+    if (!text.startsWith("{") || !text.includes(V2BOX_MAGIC)) return false;
+    const obj = JSON.parse(text);
+    return obj && obj.magic === V2BOX_MAGIC && Boolean(obj.ciphertext && obj.nonce && obj.tag);
+  } catch {
+    return false;
+  }
+}
+function decodeV2BoxLockedLink(text) {
+  const trimmed = String(text || "").trim();
+  const idx = trimmed.toLowerCase().indexOf("v2box://locked=");
+  if (idx === -1) {
+    throw new Error("\u0644\u06CC\u0646\u06A9 \u0645\u0639\u062A\u0628\u0631 v2box://locked= \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+  }
+  const body = trimmed.slice(idx + "v2box://locked=".length).trim();
+  const plain = decodeB64Flexible(body).toString("utf8");
+  return {
+    type: "v2box_link",
+    rawText: plain,
+    fields: { Format: "V2Box Locked Link (Base64)" }
+  };
+}
+function decryptV2BoxExport(fileBytes, password = "") {
+  const rawText = Buffer.from(fileBytes).toString("utf8").trim();
+  let exp;
+  try {
+    exp = JSON.parse(rawText);
+  } catch {
+    throw new Error("\u0633\u0627\u062E\u062A\u0627\u0631 JSON \u0641\u0627\u06CC\u0644 V2Box \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  if (!exp || exp.magic !== V2BOX_MAGIC) {
+    throw new Error("\u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 \u06CC\u06A9 \u062E\u0631\u0648\u062C\u06CC \u0645\u0639\u062A\u0628\u0631 V2Box (.v2box) \u0646\u06CC\u0633\u062A.");
+  }
+  if (!exp.ciphertext || !exp.nonce || !exp.tag) {
+    throw new Error("\u0641\u06CC\u0644\u062F\u0647\u0627\u06CC \u0631\u0645\u0632\u0646\u06AF\u0627\u0631\u06CC \u0641\u0627\u06CC\u0644 V2Box \u0646\u0627\u0642\u0635 \u0647\u0633\u062A\u0646\u062F.");
+  }
+  let key = V2BOX_STATIC_KEY;
+  if (exp.isPasswordProtected) {
+    if (!password) {
+      const err2 = new Error("\u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 V2Box \u0631\u0645\u0632\u062F\u0627\u0631 \u0627\u0633\u062A. \u0644\u0637\u0641\u0627\u064B \u0631\u0645\u0632 \u0622\u0646 \u0631\u0627 \u0647\u0645\u0631\u0627\u0647 \u0641\u0627\u06CC\u0644 \u0627\u0631\u0633\u0627\u0644 \u06A9\u0646\u06CC\u062F.");
+      err2.needsPassword = true;
+      throw err2;
+    }
+    key = crypto5.createHash("sha256").update(String(password), "utf8").digest();
+  }
+  const nonce = decodeB64Flexible(exp.nonce);
+  const tag = decodeB64Flexible(exp.tag);
+  const ciphertext = decodeB64Flexible(exp.ciphertext);
+  if (nonce.length !== V2BOX_NONCE_SIZE || tag.length !== V2BOX_TAG_SIZE || ciphertext.length === 0) {
+    throw new Error("\u0627\u0646\u062F\u0627\u0632\u0647 nonce/tag/ciphertext \u062F\u0631 \u0641\u0627\u06CC\u0644 V2Box \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  let plainBuf;
+  try {
+    const decipher = crypto5.createDecipheriv("aes-256-gcm", key, nonce);
+    decipher.setAuthTag(tag);
+    plainBuf = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    if (exp.isPasswordProtected) {
+      const err2 = new Error("\u0631\u0645\u0632 \u0641\u0627\u06CC\u0644 V2Box \u0627\u0634\u062A\u0628\u0627\u0647 \u0627\u0633\u062A \u06CC\u0627 \u0641\u0627\u06CC\u0644 \u062E\u0631\u0627\u0628 \u0627\u0633\u062A.");
+      err2.invalidPassword = true;
+      throw err2;
+    }
+    throw new Error("\u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0641\u0627\u06CC\u0644 V2Box \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F.");
+  }
+  const plainText = plainBuf.toString("utf8");
+  const fields = {
+    Version: String(exp.version ?? ""),
+    PasswordProtected: exp.isPasswordProtected ? "Yes" : "No"
+  };
+  if (exp.expirationTimestamp) {
+    fields.Expires = new Date(Math.round(exp.expirationTimestamp * 1e3)).toISOString();
+  }
+  if (Array.isArray(exp.allowedDeviceIDs) && exp.allowedDeviceIDs.length > 0) {
+    fields.DeviceLock = exp.allowedDeviceIDs.join(", ");
+  }
+  let parsedPayload = null;
+  try {
+    parsedPayload = JSON.parse(plainText);
+  } catch {
+  }
+  const rawConfigs = [];
+  if (parsedPayload && typeof parsedPayload === "object") {
+    const raws = parsedPayload.raws || parsedPayload.b;
+    if (raws && typeof raws === "object") {
+      for (const val of Object.values(raws)) {
+        if (typeof val === "string" && val.trim()) rawConfigs.push(val.trim());
+      }
+    }
+    const configs = Array.isArray(parsedPayload.configs) ? parsedPayload.configs : Array.isArray(parsedPayload.a) ? parsedPayload.a : [];
+    return {
+      type: "v2box",
+      fields,
+      configs,
+      rawConfigs,
+      rawText: plainText
+    };
+  }
+  return {
+    type: "v2box",
+    fields,
+    configs: [],
+    rawConfigs: [],
+    rawText: plainText
+  };
+}
+
+// src/core/zsx.js
+import crypto6 from "node:crypto";
+var ZSX_MAGIC = Buffer.from("ZSX1", "ascii");
+var ZSX_VERSION_LEGACY = 1;
+var ZSX_VERSION_CURRENT = 2;
+var ZSX_NONCE_SIZE = 12;
+var ZSX_TAG_SIZE = 16;
+var ZSX_CFG_AAD = Buffer.from("zsx-cfg-v1", "utf8");
+var ZSX_OPEN_KEY = crypto6.createHash("sha256").update("ZedSecure .zsx v2", "utf8").digest();
+function decodeB64Flexible2(value) {
+  const clean = String(value || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+  const pad = clean.length % 4 ? "=".repeat(4 - clean.length % 4) : "";
+  return Buffer.from(clean + pad, "base64");
+}
+function aesGcmOpen(key, nonce, aad, sealed) {
+  if (sealed.length < ZSX_TAG_SIZE) {
+    throw new Error("Ciphertext too short");
+  }
+  const ciphertext = sealed.subarray(0, sealed.length - ZSX_TAG_SIZE);
+  const tag = sealed.subarray(sealed.length - ZSX_TAG_SIZE);
+  const decipher = crypto6.createDecipheriv("aes-256-gcm", key, nonce);
+  decipher.setAAD(aad);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+function isZsxBuffer(fileBytes) {
+  return fileBytes && fileBytes.length >= 5 && Buffer.from(fileBytes.subarray(0, 4)).equals(ZSX_MAGIC);
+}
+function isZedSecureLink(input) {
+  return String(input || "").trim().toLowerCase().startsWith("zedsecure://");
+}
+function decodeZedSecureLink(text) {
+  const trimmed = String(text || "").trim();
+  const schemeLen = "zedsecure://".length;
+  if (!trimmed.toLowerCase().startsWith("zedsecure://")) {
+    throw new Error("\u0644\u06CC\u0646\u06A9 \u0645\u0639\u062A\u0628\u0631 zedsecure:// \u0646\u06CC\u0633\u062A.");
+  }
+  const rest = trimmed.slice(schemeLen);
+  const body = rest.split("#")[0].trim();
+  const raw = decodeB64Flexible2(body).toString("utf8");
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    throw new Error("\u0645\u062D\u062A\u0648\u0627\u06CC JSON \u062F\u0627\u062E\u0644 \u0644\u06CC\u0646\u06A9 zedsecure:// \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  const fields = {
+    Version: String(payload.v ?? ""),
+    Name: String(payload.n || ""),
+    Source: String(payload.s?.kind || "unknown")
+  };
+  const members = Array.isArray(payload.m) ? payload.m.filter((m) => typeof m === "string" && m.trim()) : [];
+  return {
+    type: "zedsecure_link",
+    fields,
+    members,
+    rawText: members.length > 0 ? members.join("\n") : raw
+  };
+}
+function decryptZsxVault(fileBytes) {
+  const data = Buffer.from(fileBytes);
+  const headerLen = ZSX_MAGIC.length + 1;
+  if (data.length < headerLen + ZSX_NONCE_SIZE + ZSX_TAG_SIZE) {
+    throw new Error("\u0627\u0646\u062F\u0627\u0632\u0647 \u0641\u0627\u06CC\u0644 \u0628\u0631\u0627\u06CC \u06CC\u06A9 \u0648\u0627\u0644\u062A ZedSecure (.zsx) \u06A9\u0648\u062A\u0627\u0647 \u0627\u0633\u062A.");
+  }
+  if (!data.subarray(0, ZSX_MAGIC.length).equals(ZSX_MAGIC)) {
+    throw new Error("\u0627\u0645\u0636\u0627\u06CC \u0641\u0627\u06CC\u0644 ZedSecure (.zsx) \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  const version = data[ZSX_MAGIC.length];
+  if (version === ZSX_VERSION_LEGACY) {
+    throw new Error("\u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 \u0628\u0627 \u0646\u0633\u062E\u0647 \u0642\u062F\u06CC\u0645\u06CC ZedSecure (v1) \u0633\u0627\u062E\u062A\u0647 \u0634\u062F\u0647 \u0648 \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u062F.");
+  }
+  if (version !== ZSX_VERSION_CURRENT) {
+    throw new Error(`\u0646\u0633\u062E\u0647 \u0641\u0627\u06CC\u0644 .zsx (${version}) \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u062F.`);
+  }
+  const header = data.subarray(0, headerLen);
+  const nonce = data.subarray(headerLen, headerLen + ZSX_NONCE_SIZE);
+  const sealed = data.subarray(headerLen + ZSX_NONCE_SIZE);
+  let inner;
+  try {
+    const plainMeta = aesGcmOpen(ZSX_OPEN_KEY, nonce, header, sealed);
+    inner = JSON.parse(plainMeta.toString("utf8"));
+  } catch {
+    throw new Error("\u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u0644\u0627\u06CC\u0647 \u0628\u06CC\u0631\u0648\u0646\u06CC \u0641\u0627\u06CC\u0644 ZedSecure (.zsx) \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F.");
+  }
+  if (inner.mode === 1) {
+    throw new Error("\u{1F512} \u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 ZedSecure (.zsx) \u062F\u0627\u0631\u0627\u06CC \u0631\u0645\u0632 Argon2id \u0627\u0633\u062A \u0648 \u0628\u0647 \u062F\u0644\u06CC\u0644 \u0645\u062D\u062F\u0648\u062F\u06CC\u062A \u067E\u0631\u062F\u0627\u0632\u0634\u06CC \u06A9\u0644\u0627\u062F\u0641\u0644\u0631 \u0648\u0631\u06A9\u0631\u060C \u062F\u0631 \u062D\u0627\u0644 \u062D\u0627\u0636\u0631 \u0641\u0642\u0637 \u0641\u0627\u06CC\u0644\u200C\u0647\u0627\u06CC \u0628\u062F\u0648\u0646 \u0631\u0645\u0632 \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0645\u06CC\u200C\u0634\u0648\u0646\u062F.");
+  }
+  if (inner.mode !== 0) {
+    throw new Error(`\u062D\u0627\u0644\u062A \u0642\u0641\u0644 \u0641\u0627\u06CC\u0644 .zsx (${inner.mode}) \u067E\u0634\u062A\u06CC\u0628\u0627\u0646\u06CC \u0646\u0645\u06CC\u200C\u0634\u0648\u062F.`);
+  }
+  const cfgNonce = decodeB64Flexible2(inner.cfgNonce);
+  const cfgCipher = decodeB64Flexible2(inner.cfgCipher);
+  if (cfgNonce.length !== ZSX_NONCE_SIZE) {
+    throw new Error("\u0627\u0646\u062F\u0627\u0632\u0647 nonce \u06A9\u0627\u0646\u0641\u06CC\u06AF \u062F\u0627\u062E\u0644 \u0641\u0627\u06CC\u0644 .zsx \u0646\u0627\u0645\u0639\u062A\u0628\u0631 \u0627\u0633\u062A.");
+  }
+  let payloadText;
+  try {
+    payloadText = aesGcmOpen(ZSX_OPEN_KEY, cfgNonce, ZSX_CFG_AAD, cfgCipher).toString("utf8").trim();
+  } catch {
+    throw new Error("\u0631\u0645\u0632\u06AF\u0634\u0627\u06CC\u06CC \u06A9\u0627\u0646\u0641\u06CC\u06AF \u062F\u0627\u062E\u0644\u06CC \u0641\u0627\u06CC\u0644 ZedSecure (.zsx) \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F.");
+  }
+  const fields = {
+    Name: String(inner.nameEn || inner.nameFa || ""),
+    PasswordProtected: "No"
+  };
+  if (inner.note) fields.Note = String(inner.note);
+  if (inner.createdAt) fields.Created = new Date(inner.createdAt).toISOString();
+  if (inner.expiresAt) fields.Expires = new Date(inner.expiresAt).toISOString();
+  if (isZedSecureLink(payloadText)) {
+    const linkRes = decodeZedSecureLink(payloadText);
+    return {
+      type: "zsx",
+      fields: { ...fields, ...linkRes.fields },
+      members: linkRes.members,
+      rawText: linkRes.rawText
+    };
+  }
+  return {
+    type: "zsx",
+    fields,
+    members: [],
+    rawText: payloadText
+  };
+}
+
+// src/core/tls_tunnel.js
+import crypto7 from "node:crypto";
+var TLS_BLOB_PREFIX = 12;
+var TLS_IV_SIZE = 36;
+var TLS_IV_PART = TLS_IV_SIZE / 2;
+var TLS_BLOB_SUFFIX = 84;
+var TLS_BLOB_OVERHEAD = TLS_BLOB_PREFIX + TLS_IV_SIZE + TLS_BLOB_SUFFIX;
+var TLS_GCM_TAG_SIZE = 16;
+var TLS_MIN_CIPHER = 2 * TLS_GCM_TAG_SIZE;
+var TLS_B64_CHARS = new Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+var TLS_KEY_LITERALS = [
+  "0Vtx%\u0431\u043D\u043Ea\u06363nh\u01B0nV5\u1EA1\u03C4\u03B7\u03C23",
+  "%\u0431\u043D\u043Ea\u063623nh\u01B0ng5\u1EA1\u03C4\u03B7\u03C2\u4F1A#",
+  "4%\u0431\u043D\u043Ea\u063623nh\u01B0ng5B\u1EA1F\u6162\u4F1A#",
+  "\xCBG(FG2e3df|@4%a\u063623\\5FB\u1EA1nHsF#",
+  "VxF\xB03DgKa$\xA8%\xB7\xB0s$5!\xB2\xB9\xACh00k"
+];
+var TLS_KEYS = TLS_KEY_LITERALS.map(
+  (lit) => Buffer.from(Array.from(lit).reverse().join(""), "utf8")
+);
+var TLS_FIELD_SPECS = [
+  ["tag", "raw"],
+  ["server", "raw"],
+  ["port", "port"],
+  ["sshServer", "bool"],
+  ["sshUser", "text"],
+  ["sshPassword", "text"],
+  ["sshHost", "text"],
+  ["portSpec", "text"],
+  ["customPort", "text"],
+  ["sshPort", "text"],
+  ["reserved10", "raw"],
+  ["usePayload", "bool"],
+  ["payload", "text"],
+  ["useSni", "bool"],
+  ["sniHost", "text"],
+  ["usePayloadAt", "bool"],
+  ["payloadAt", "text"],
+  ["useProxy", "bool"],
+  ["proxyHost", "text"],
+  ["proxyPort", "text"],
+  ["ipv6", "bool"],
+  ["tcpFastOpen", "bool"],
+  ["tlsChannelOff", "bool"],
+  ["tcpProto", "bool"],
+  ["reserved24", "raw"],
+  ["blockMethod", "bool"],
+  ["blockTorrent", "bool"],
+  ["message", "text"],
+  ["blockRootDevice", "bool"]
+];
+function reverseBuf(buf) {
+  const out = Buffer.allocUnsafe(buf.length);
+  for (let i2 = 0; i2 < buf.length; i2++) out[i2] = buf[buf.length - 1 - i2];
+  return out;
+}
+function decodeTlsBase64(rawBytes) {
+  const rev2 = reverseBuf(Buffer.from(rawBytes));
+  let clean = "";
+  for (let i2 = 0; i2 < rev2.length; i2++) {
+    const ch = String.fromCharCode(rev2[i2]);
+    if (TLS_B64_CHARS.has(ch)) clean += ch;
+  }
+  if (!clean) throw new Error("\u062F\u0627\u062F\u0647 Base64 \u062F\u0631 \u0641\u0627\u06CC\u0644 TLS Tunnel \u06CC\u0627\u0641\u062A \u0646\u0634\u062F.");
+  const pad = clean.length % 4 ? "=".repeat(4 - clean.length % 4) : "";
+  return Buffer.from(clean + pad, "base64");
+}
+function decryptTlsTunnel(fileBytes, fileName = "TLS-Tunnel") {
+  const blob = decodeTlsBase64(fileBytes);
+  if (blob.length < TLS_BLOB_OVERHEAD + TLS_MIN_CIPHER) {
+    throw new Error("\u0627\u0646\u062F\u0627\u0632\u0647 \u0641\u0627\u06CC\u0644 TLS Tunnel (.tls) \u06A9\u0648\u062A\u0627\u0647\u200C\u062A\u0631 \u0627\u0632 \u062D\u062F \u0645\u062C\u0627\u0632 \u0627\u0633\u062A.");
+  }
+  const half = Math.floor((blob.length - TLS_BLOB_OVERHEAD) / 2);
+  const iv = Buffer.concat([
+    reverseBuf(blob.subarray(half + TLS_BLOB_PREFIX, half + TLS_BLOB_PREFIX + TLS_IV_PART)),
+    reverseBuf(blob.subarray(blob.length - 102, blob.length - 84))
+  ]);
+  const sealed = Buffer.concat([
+    reverseBuf(blob.subarray(TLS_BLOB_PREFIX, half + TLS_BLOB_PREFIX)),
+    reverseBuf(blob.subarray(half + TLS_IV_PART + TLS_BLOB_PREFIX, blob.length - 102))
+  ]);
+  const ciphertext = sealed.subarray(0, sealed.length - TLS_GCM_TAG_SIZE);
+  const tag = sealed.subarray(sealed.length - TLS_GCM_TAG_SIZE);
+  let plaintext = null;
+  let keyIndex = -1;
+  for (let i2 = 0; i2 < TLS_KEYS.length; i2++) {
+    try {
+      const k = TLS_KEYS[i2];
+      const alg = k.length === 16 ? "aes-128-gcm" : k.length === 24 ? "aes-192-gcm" : "aes-256-gcm";
+      const decipher = crypto7.createDecipheriv(alg, k, iv, { authTagLength: TLS_GCM_TAG_SIZE });
+      decipher.setAuthTag(tag);
+      plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      keyIndex = i2;
+      break;
+    } catch {
+    }
+  }
+  if (!plaintext) {
+    throw new Error("\u0647\u06CC\u0686\u200C\u06CC\u06A9 \u0627\u0632 \u06A9\u0644\u06CC\u062F\u0647\u0627\u06CC TLS Tunnel \u0628\u0627 \u0627\u06CC\u0646 \u0641\u0627\u06CC\u0644 \u0645\u0637\u0627\u0628\u0642\u062A \u0646\u062F\u0627\u0634\u062A.");
+  }
+  const text = plaintext.toString("utf8").replace(/^\uFEFF/, "").replace(/\0+$/, "");
+  const rawFields = text.split(":");
+  if (rawFields.length < TLS_FIELD_SPECS.length) {
+    throw new Error(`\u0633\u0627\u062E\u062A\u0627\u0631 \u0641\u06CC\u0644\u062F\u0647\u0627\u06CC TLS Tunnel \u0646\u0627\u0642\u0635 \u0627\u0633\u062A (${rawFields.length}).`);
+  }
+  const values = {};
+  for (let i2 = 0; i2 < TLS_FIELD_SPECS.length; i2++) {
+    const [key, kind] = TLS_FIELD_SPECS[i2];
+    const stored = String(rawFields[i2] || "").trim();
+    if (stored && kind === "text") {
+      try {
+        const pad = stored.length % 4 ? "=".repeat(4 - stored.length % 4) : "";
+        values[key] = Buffer.from(stored + pad, "base64").toString("utf8");
+      } catch {
+        values[key] = stored;
+      }
+    } else {
+      values[key] = stored;
+    }
+  }
+  const profiles = [];
+  const baseName = fileName.replace(/\.tls$/i, "");
+  if (values.sshHost) {
+    const portNum = parseInt(values.sshPort || values.customPort || "443", 10) || 443;
+    profiles.push({
+      type: "ssh",
+      protocol: "ssh",
+      name: `${baseName}-SSH`,
+      server: values.sshHost.trim(),
+      serverPort: portNum,
+      username: (values.sshUser || "root").trim(),
+      password: (values.sshPassword || "").trim(),
+      sni: values.sniHost || "",
+      payload: values.payload || ""
+    });
+  } else if (values.proxyHost) {
+    const portNum = parseInt(values.proxyPort || "8080", 10) || 8080;
+    profiles.push({
+      type: "http",
+      protocol: "http",
+      name: `${baseName}-Proxy`,
+      server: values.proxyHost.trim(),
+      serverPort: portNum,
+      sni: values.sniHost || "",
+      payload: values.payload || ""
+    });
+  }
+  return {
+    type: "tls_tunnel",
+    fields: {
+      Tag: values.tag || "",
+      KeyIndex: String(keyIndex),
+      SniHost: values.sniHost || "",
+      Message: values.message || "",
+      Payload: values.payload || ""
+    },
+    profiles
+  };
+}
+
+// src/parsers/ehi.js
+import crypto8 from "node:crypto";
 var L1_KEY2 = Buffer.from("7e1210f7aab956f7a668bda6e57feddb7f84ad840aef8d27b1b969959be3ab6c", "hex");
 var L2_KEY2 = Buffer.from("b2bc617c32d8b9eb1943a5ffa8051eea", "hex");
 var XXTEA_KEY_STR = "null=V5kU5+FFrY\0";
@@ -6120,7 +6529,7 @@ var STD_BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 var MESSAGE_XOR_KEY = Buffer.from("EHIMSG", "ascii");
 function decryptAesCbcNoPad(ciphertext, key, iv) {
   try {
-    const cipher = crypto5.createDecipheriv(key.length === 32 ? "aes-256-cbc" : "aes-128-cbc", key, iv);
+    const cipher = crypto8.createDecipheriv(key.length === 32 ? "aes-256-cbc" : "aes-128-cbc", key, iv);
     cipher.setAutoPadding(false);
     return Buffer.concat([cipher.update(ciphertext), cipher.final()]);
   } catch {
@@ -12134,10 +12543,55 @@ async function processFileDecryption(fileBytes, fileName, password = "", options
       name: fileName.replace(/\.zip$/i, ""),
       profiles: zipProfiles
     };
+  } else if (name.endsWith(".v2box") || isV2BoxExportBuffer(fileBytes)) {
+    let lastErr = null;
+    let dec = null;
+    for (let ci = 0; ci < candidates.length; ci++) {
+      try {
+        dec = decryptV2BoxExport(fileBytes, candidates[ci]);
+        lastErr = null;
+        break;
+      } catch (err2) {
+        lastErr = err2;
+        if (!err2.needsPassword && !err2.invalidPassword) throw err2;
+      }
+    }
+    if (!dec && lastErr) throw lastErr;
+    const profiles = [];
+    const chunks = [...dec.rawConfigs || []];
+    if (dec.configs && dec.configs.length > 0) chunks.push(JSON.stringify(dec.configs));
+    if (chunks.length === 0 && dec.rawText) chunks.push(dec.rawText);
+    for (const chunk of chunks) {
+      try {
+        const sub = await parseSubscription(chunk, { fileName, skipFilter: true });
+        if (sub?.profiles?.length) profiles.push(...sub.profiles);
+      } catch {
+      }
+    }
+    result = { type: "v2box", name: fileName.replace(/\.v2box$/i, ""), fields: dec.fields, profiles };
+  } else if (name.endsWith(".zsx") || isZsxBuffer(fileBytes)) {
+    const dec = decryptZsxVault(fileBytes);
+    const profiles = [];
+    if (dec.rawText) {
+      try {
+        const sub = await parseSubscription(dec.rawText, { fileName, skipFilter: true });
+        if (sub?.profiles?.length) profiles.push(...sub.profiles);
+      } catch {
+      }
+    }
+    result = { type: "zsx", name: dec.fields?.Name || fileName.replace(/\.zsx$/i, ""), fields: dec.fields, profiles };
+  } else if (name.endsWith(".tls")) {
+    result = decryptTlsTunnel(fileBytes, fileName);
   } else {
     const text = Buffer.from(fileBytes).toString("utf8");
     const trimmed = text.trim();
-    if (trimmed.startsWith("slipnet://") || trimmed.startsWith("slipnet-enc://") || trimmed.startsWith("slipnet-bundle-enc://")) {
+    if (isV2BoxLockedLink(trimmed)) {
+      const dec = decodeV2BoxLockedLink(trimmed);
+      result = await parseSubscription(dec.rawText, { fileName, skipFilter: true });
+    } else if (isZedSecureLink(trimmed)) {
+      const dec = decodeZedSecureLink(trimmed);
+      result = await parseSubscription(dec.rawText, { fileName, skipFilter: true });
+    } else if (trimmed.startsWith("slipnet://") || trimmed.startsWith("slipnet-enc://") || trimmed.startsWith("slipnet-bundle-enc://")) {
       result = decryptSlipNet(trimmed, password);
     } else if (trimmed.startsWith("ssc://")) {
       result = decryptSsc(trimmed, fileName);
@@ -15087,7 +15541,7 @@ var MEM_PROCESSED_UPDATES = /* @__PURE__ */ new Set();
 function deriveWebhookSecret(token, env = {}) {
   if (env?.WEBHOOK_SECRET) return String(env.WEBHOOK_SECRET);
   if (!token) return "";
-  return crypto6.createHash("sha256").update(`${token}:cf_decryptor_wh`).digest("hex").slice(0, 32);
+  return crypto9.createHash("sha256").update(`${token}:cf_decryptor_wh`).digest("hex").slice(0, 32);
 }
 var index_default = {
   async fetch(request, env, ctx) {

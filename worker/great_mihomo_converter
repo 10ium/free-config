@@ -641,10 +641,10 @@ function isValidSniOrHost(sni) {
 function isValidUuid(uuid) {
   if (!uuid || typeof uuid !== "string") return false;
   const u = uuid.trim();
-  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(u)) {
+  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?::[0-9a-fA-F]{4})?$/i.test(u)) {
     return true;
   }
-  if (/^[0-9a-fA-F]{32}$/i.test(u)) {
+  if (/^[0-9a-fA-F]{32}(?::[0-9a-fA-F]{4})?$/i.test(u)) {
     return true;
   }
   return false;
@@ -1598,7 +1598,11 @@ function parseUriConfig(uri) {
       const isVless = low.startsWith("vless://");
       const proto = isVless ? "vless" : "trojan";
       const parsedUrl = new URL(uri);
-      const uuidOrPass = decodeURIComponent(parsedUrl.username || "");
+      const rawUserPart = decodeURIComponent(parsedUrl.username || "");
+      const rawPassPart = decodeURIComponent(parsedUrl.password || "");
+      const uuidOrPass = (isVless && /^[0-9a-fA-F]{4}$/.test(rawPassPart))
+        ? `${rawUserPart}:${rawPassPart}`
+        : rawUserPart;
       const server = parsedUrl.hostname;
       const port = parseInt(parsedUrl.port, 10) || 443;
       const q = parsedUrl.searchParams;
@@ -2961,7 +2965,8 @@ function formatProxyYaml(p) {
       }
     }
     if (tls && sni) lines.push(`    servername: "${sni}"`);
-    if (p.fingerprint && String(p.fingerprint).trim()) lines.push(`    client-fingerprint: ${p.fingerprint}`);
+    const vlessFp = p.fingerprint && String(p.fingerprint).trim() ? String(p.fingerprint).trim() : (p.reality || p.security === "reality" ? "chrome" : "");
+    if (vlessFp) lines.push(`    client-fingerprint: ${vlessFp}`);
     if (tls && p.alpn && !(p.reality || p.security === "reality")) {
       const alpnArr = Array.isArray(p.alpn) ? p.alpn : String(p.alpn).split(",").map((a) => a.trim()).filter(Boolean);
       if (alpnArr.length) {
@@ -2990,6 +2995,8 @@ function formatProxyYaml(p) {
       lines.push(`      mode: "${p.mode || "auto"}"`);
       const xPad = p.xPaddingBytes || p["x-padding-bytes"] || p.x_padding_bytes || p.extra?.xPaddingBytes || p.extra?.x_padding_bytes;
       if (xPad && String(xPad).trim()) lines.push(`      x-padding-bytes: "${String(xPad).trim()}"`);
+      const xMaxBuf = p.maxReceiveBufferPerStream || p["max-receive-buffer-per-stream"] || p["xhttp-opts"]?.["max-receive-buffer-per-stream"];
+      if (xMaxBuf && Number(xMaxBuf) > 0) lines.push(`      max-receive-buffer-per-stream: ${Math.floor(Number(xMaxBuf))}`);
     } else if (isHttpUpgrade) {
       let wsPath = p.path || "/";
       wsPath = wsPath.replace(/%(?![\\da-fA-F]{2})/g, "%25");
@@ -3057,6 +3064,8 @@ function formatProxyYaml(p) {
       lines.push(`      mode: "${p.mode || "auto"}"`);
       const xPad = p.xPaddingBytes || p["x-padding-bytes"] || p.x_padding_bytes || p.extra?.xPaddingBytes || p.extra?.x_padding_bytes;
       if (xPad && String(xPad).trim()) lines.push(`      x-padding-bytes: "${String(xPad).trim()}"`);
+      const xMaxBuf = p.maxReceiveBufferPerStream || p["max-receive-buffer-per-stream"] || p["xhttp-opts"]?.["max-receive-buffer-per-stream"];
+      if (xMaxBuf && Number(xMaxBuf) > 0) lines.push(`      max-receive-buffer-per-stream: ${Math.floor(Number(xMaxBuf))}`);
     } else if (isHttpUpgrade) {
       let wsPath = p.path || "/";
       wsPath = wsPath.replace(/%(?![\\da-fA-F]{2})/g, "%25");
@@ -3113,6 +3122,8 @@ function formatProxyYaml(p) {
       lines.push(`      mode: "${p.mode || "auto"}"`);
       const xPad = p.xPaddingBytes || p["x-padding-bytes"] || p.x_padding_bytes || p.extra?.xPaddingBytes || p.extra?.x_padding_bytes;
       if (xPad && String(xPad).trim()) lines.push(`      x-padding-bytes: "${String(xPad).trim()}"`);
+      const xMaxBuf = p.maxReceiveBufferPerStream || p["max-receive-buffer-per-stream"] || p["xhttp-opts"]?.["max-receive-buffer-per-stream"];
+      if (xMaxBuf && Number(xMaxBuf) > 0) lines.push(`      max-receive-buffer-per-stream: ${Math.floor(Number(xMaxBuf))}`);
     } else if (isHttpUpgrade) {
       let wsPath = p.path || "/";
       wsPath = wsPath.replace(/%(?![\\da-fA-F]{2})/g, "%25");
@@ -3315,9 +3326,39 @@ function formatProxyYaml(p) {
   } else if (proto === "naive") {
     if (p.username) lines.push(`    username: ${JSON.stringify(p.username)}`);
     lines.push(`    password: ${JSON.stringify(String(p.password || ""))}`);
+    if (p.protocol && ["https", "http", "quic"].includes(String(p.protocol).toLowerCase())) {
+      lines.push(`    protocol: ${String(p.protocol).toLowerCase()}`);
+    }
     if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
+    if (p.udp) lines.push(`    udp: true`);
+    if (p.udpOverTcp || p["udp-over-tcp"]) {
+      lines.push(`    udp-over-tcp: true`);
+      const uotVer = p.udpOverTcpVersion || p["udp-over-tcp-version"];
+      if (uotVer === 1 || uotVer === 2) lines.push(`    udp-over-tcp-version: ${uotVer}`);
+    }
+    const ech = p.echOpts || p["ech-opts"];
+    if (ech && typeof ech === "object" && ech.enable) {
+      lines.push(`    ech-opts:`);
+      lines.push(`      enable: true`);
+      if (ech.config) lines.push(`      config: ${JSON.stringify(String(ech.config))}`);
+      if (ech["query-server-name"] || ech.queryServerName) {
+        lines.push(`      query-server-name: ${JSON.stringify(String(ech["query-server-name"] || ech.queryServerName))}`);
+      }
+    }
+    if (p.idleTimeout || p["idle-timeout"]) lines.push(`    idle-timeout: ${parseInt(p.idleTimeout || p["idle-timeout"], 10)}`);
+    if (p.tunnelTimeout || p["tunnel-timeout"]) lines.push(`    tunnel-timeout: ${parseInt(p.tunnelTimeout || p["tunnel-timeout"], 10)}`);
+    if (p.insecureConcurrency || p["insecure-concurrency"]) lines.push(`    insecure-concurrency: ${parseInt(p.insecureConcurrency || p["insecure-concurrency"], 10)}`);
+    if (p.extraHeaders || p["extra-headers"]) lines.push(`    extra-headers: ${JSON.stringify(String(p.extraHeaders || p["extra-headers"]))}`);
   } else if (proto === "tailscale" || proto === "tailcat") {
     if (p.authKey) lines.push(`    auth-key: ${JSON.stringify(p.authKey)}`);
+    const advTags = p.advertiseTags || p["advertise-tags"];
+    if (advTags) {
+      const tagsArr = Array.isArray(advTags) ? advTags : String(advTags).split(",").map((t) => t.trim()).filter(Boolean);
+      if (tagsArr.length) {
+        lines.push(`    advertise-tags:`);
+        tagsArr.forEach((t) => lines.push(`      - ${JSON.stringify(String(t))}`));
+      }
+    }
   } else if (proto === "shadowquic") {
     if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
     if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
@@ -3325,7 +3366,36 @@ function formatProxyYaml(p) {
     if (p.username) lines.push(`    username: ${JSON.stringify(p.username)}`);
     if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
   } else if (proto === "sudoku") {
-    if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
+    const sKey = p.key || p.password || "";
+    const serverKey = p.serverKey || p["server-key"] || "";
+    if (sKey) lines.push(`    key: ${JSON.stringify(String(sKey))}`);
+    if (serverKey) {
+      lines.push(`    server-key: ${JSON.stringify(String(serverKey))}`);
+      const pRate = p.paddingRate ?? p["padding-rate"];
+      if (pRate !== void 0) lines.push(`    padding-rate: ${Number(pRate)}`);
+      if (p.udpMode || p["udp-mode"]) lines.push(`    udp-mode: ${JSON.stringify(String(p.udpMode || p["udp-mode"]))}`);
+      if (p.conns !== void 0) lines.push(`    conns: ${parseInt(p.conns, 10) || 2}`);
+      const tt = p.tableType || p["table-type"];
+      if (tt && ["prefer_ascii", "prefer_entropy"].includes(tt)) lines.push(`    table-type: ${tt}`);
+    } else {
+      if (p.aeadMethod || p["aead-method"]) lines.push(`    aead-method: ${p.aeadMethod || p["aead-method"]}`);
+      if (p.paddingMin !== void 0 || p["padding-min"] !== void 0) lines.push(`    padding-min: ${parseInt(p.paddingMin ?? p["padding-min"], 10)}`);
+      if (p.paddingMax !== void 0 || p["padding-max"] !== void 0) lines.push(`    padding-max: ${parseInt(p.paddingMax ?? p["padding-max"], 10)}`);
+      const pRate = p.paddingRate ?? p["padding-rate"];
+      if (pRate !== void 0) lines.push(`    padding-rate: ${Number(pRate)}`);
+      const tt = p.tableType || p["table-type"];
+      if (tt) lines.push(`    table-type: ${tt}`);
+      if (p.multiplex) lines.push(`    multiplex: ${JSON.stringify(String(p.multiplex))}`);
+    }
+    const hm = p.httpmask;
+    if (hm && typeof hm === "object") {
+      lines.push(`    httpmask:`);
+      lines.push(`      disable: ${hm.disable ? "true" : "false"}`);
+      if (!serverKey && hm.mode) lines.push(`      mode: ${hm.mode}`);
+      if (hm.tls !== void 0) lines.push(`      tls: ${hm.tls ? "true" : "false"}`);
+      if (hm.host !== void 0) lines.push(`      host: ${JSON.stringify(String(hm.host))}`);
+      if (!serverKey && hm["path-root"]) lines.push(`      path-root: ${JSON.stringify(String(hm["path-root"]))}`);
+    }
     if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
   } else if (proto === "mieru") {
     if (p.username) lines.push(`    username: ${JSON.stringify(p.username)}`);
@@ -3451,6 +3521,8 @@ function streamQuery(stream = {}) {
   } else if (network === "xdrive") {
     const xd = stream.xdriveSettings || {};
     if (xd.service) q.set("service", xd.service);
+    if (xd.backend) q.set("backend", xd.backend);
+    if (xd.endpoint) q.set("endpoint", xd.endpoint);
     if (xd.concurrency) q.set("concurrency", String(Math.min(128, parseInt(xd.concurrency, 10) || 8)));
   } else if (network === "tcp") {
     const tcp = stream.tcpSettings || {};
@@ -3477,7 +3549,10 @@ function streamQuery(stream = {}) {
   }
   if (stream.finalmaskSettings || stream.finalmask) {
     const fm = stream.finalmaskSettings || stream.finalmask;
-    if (fm.type) q.set("finalmaskType", fm.type);
+    if (fm.type) {
+      const fmType = String(fm.type).toLowerCase() === "sudoku" ? "tsudoku" : String(fm.type);
+      q.set("finalmaskType", fmType);
+    }
     const pads = fm.paddings || fm.padding;
     if (pads) {
       const pArr = Array.isArray(pads) ? pads : [pads];

@@ -6757,6 +6757,7 @@ function parseMihomoYaml(rawText, fileName = "Mihomo") {
       serviceName: grpc["grpc-service-name"] || "",
       mode: xhttp.mode || void 0,
       xPaddingBytes: xhttp["x-padding-bytes"] || xhttp.xPaddingBytes || void 0,
+      maxReceiveBufferPerStream: xhttp["max-receive-buffer-per-stream"] ?? xhttp.maxReceiveBufferPerStream ?? void 0,
       extra: xhttp.extra || void 0,
       security: reality["public-key"] ? "reality" : p.tls ? "tls" : "none",
       tls: Boolean(p.tls),
@@ -6768,6 +6769,21 @@ function parseMihomoYaml(rawText, fileName = "Mihomo") {
       publicKey: reality["public-key"] || p["public-key"] || p.publicKey || firstPeer["public-key"] || firstPeer.publicKey || "",
       shortId: reality["short-id"] || "",
       supportX25519mlkem768: Boolean(reality["support-x25519mlkem768"]) || void 0,
+      // Tailscale / Sudoku v2 / Naive (Mihomo v1.19.35–36)
+      advertiseTags: p["advertise-tags"] || void 0,
+      key: p.key || void 0,
+      serverKey: p["server-key"] || void 0,
+      paddingRate: p["padding-rate"] ?? void 0,
+      udpMode: p["udp-mode"] || void 0,
+      conns: p.conns ?? void 0,
+      tableType: p["table-type"] || void 0,
+      httpmask: p.httpmask || void 0,
+      udpOverTcp: p["udp-over-tcp"] !== void 0 ? Boolean(p["udp-over-tcp"]) : void 0,
+      udpOverTcpVersion: p["udp-over-tcp-version"] ?? void 0,
+      idleTimeout: p["idle-timeout"] ?? void 0,
+      tunnelTimeout: p["tunnel-timeout"] ?? void 0,
+      insecureConcurrency: p["insecure-concurrency"] ?? void 0,
+      extraHeaders: p["extra-headers"] || void 0,
       // Shadowsocks
       method: p.cipher || "",
       // Wireguard / Masque / AmneziaWG
@@ -7174,10 +7190,10 @@ function isValidSniOrHost(sni) {
 function isValidUuid(uuid) {
   if (!uuid || typeof uuid !== "string") return false;
   const u = uuid.trim();
-  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/i.test(u)) {
+  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?::[0-9a-fA-F]{4})?$/i.test(u)) {
     return true;
   }
-  if (/^[0-9a-fA-F]{32}$/i.test(u)) {
+  if (/^[0-9a-fA-F]{32}(?::[0-9a-fA-F]{4})?$/i.test(u)) {
     return true;
   }
   return false;
@@ -8764,6 +8780,7 @@ async function parseSubscription(input, options = {}) {
             host: isXhttpNet ? xhttpOpts.host || "" : p["ws-opts"]?.headers?.Host || "",
             mode: xhttpOpts.mode || void 0,
             xPaddingBytes: xhttpOpts["x-padding-bytes"] || xhttpOpts.xPaddingBytes || void 0,
+            maxReceiveBufferPerStream: xhttpOpts["max-receive-buffer-per-stream"] ?? xhttpOpts.maxReceiveBufferPerStream ?? void 0,
             extra: xhttpOpts.extra || void 0,
             raw: p
           };
@@ -8827,6 +8844,7 @@ async function parseSubscription(input, options = {}) {
             host: isXhttpNet ? xhttp.host || "" : ws.headers?.Host || "",
             mode: xhttp.mode || void 0,
             xPaddingBytes: xhttp.xPaddingBytes || xhttp.x_padding_bytes || xhttp.extra?.xPaddingBytes || void 0,
+            maxReceiveBufferPerStream: xhttp.maxReceiveBufferPerStream ?? xhttp["max-receive-buffer-per-stream"] ?? void 0,
             extra: xhttp.extra || void 0,
             serviceName: grpc.serviceName || "",
             authority: grpc.authority || ""
@@ -9489,6 +9507,13 @@ function appendXhttpOptsLines(lines, p) {
   if (xPad && String(xPad).trim()) {
     lines.push(`      x-padding-bytes: "${String(xPad).trim()}"`);
   }
+  const rawMaxRecv = p.maxReceiveBufferPerStream ?? p["max-receive-buffer-per-stream"] ?? p.extra?.maxReceiveBufferPerStream ?? p.extra?.["max-receive-buffer-per-stream"];
+  if (rawMaxRecv !== void 0 && rawMaxRecv !== null && rawMaxRecv !== "") {
+    const mrb = parseInt(rawMaxRecv, 10);
+    if (!isNaN(mrb) && mrb >= 0 && mrb <= 2147483647) {
+      lines.push(`      max-receive-buffer-per-stream: ${mrb}`);
+    }
+  }
 }
 function appendWsOptsLines(lines, p, isHttpUpgrade = false, includeHostHeader = true) {
   let wsPath = p.path || "/";
@@ -9562,8 +9587,9 @@ function formatProxyYaml(p) {
       }
     }
     if (tls && sni) lines.push(`    servername: "${sni}"`);
-    if (p.fingerprint && String(p.fingerprint).trim()) lines.push(`    client-fingerprint: ${p.fingerprint}`);
     const isReality = Boolean(p.reality || p.security === "reality");
+    const fp = p.fingerprint && String(p.fingerprint).trim() || (isReality ? "chrome" : "");
+    if (fp) lines.push(`    client-fingerprint: ${fp}`);
     if (tls && !isReality) {
       if (p.skipCertVerify || p.insecure) lines.push(`    skip-cert-verify: true`);
       appendAlpnLines(lines, p.alpn);
@@ -9847,9 +9873,34 @@ function formatProxyYaml(p) {
   } else if (proto === "naive") {
     if (p.username) lines.push(`    username: ${JSON.stringify(p.username)}`);
     lines.push(`    password: ${JSON.stringify(String(p.password || ""))}`);
+    if (p.protocol && ["https", "http", "quic"].includes(String(p.protocol).toLowerCase())) {
+      lines.push(`    protocol: ${String(p.protocol).toLowerCase()}`);
+    }
     if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
+    if (p.udpOverTcp || p["udp-over-tcp"]) {
+      lines.push(`    udp: ${p.udp !== false ? "true" : "false"}`);
+      lines.push(`    udp-over-tcp: true`);
+      const uotVer = parseInt(p.udpOverTcpVersion ?? p["udp-over-tcp-version"], 10);
+      if (uotVer === 1 || uotVer === 2) lines.push(`    udp-over-tcp-version: ${uotVer}`);
+    }
+    const idleT = parseInt(p.idleTimeout ?? p["idle-timeout"], 10);
+    if (!isNaN(idleT) && idleT > 0) lines.push(`    idle-timeout: ${idleT}`);
+    const tunnelT = parseInt(p.tunnelTimeout ?? p["tunnel-timeout"], 10);
+    if (!isNaN(tunnelT) && tunnelT > 0) lines.push(`    tunnel-timeout: ${tunnelT}`);
+    const incConc = parseInt(p.insecureConcurrency ?? p["insecure-concurrency"], 10);
+    if (!isNaN(incConc) && incConc > 0) lines.push(`    insecure-concurrency: ${incConc}`);
+    if (p.extraHeaders || p["extra-headers"]) {
+      lines.push(`    extra-headers: ${JSON.stringify(String(p.extraHeaders || p["extra-headers"]))}`);
+    }
   } else if (proto === "tailscale" || proto === "tailcat") {
-    if (p.authKey) lines.push(`    auth-key: ${JSON.stringify(p.authKey)}`);
+    if (p.authKey || p["auth-key"]) lines.push(`    auth-key: ${JSON.stringify(p.authKey || p["auth-key"])}`);
+    const rawTags = p.advertiseTags ?? p["advertise-tags"];
+    if (rawTags) {
+      const tags = Array.isArray(rawTags) ? rawTags.map((t) => String(t).trim()).filter(Boolean) : [String(rawTags).trim()].filter(Boolean);
+      if (tags.length > 0) {
+        lines.push(`    advertise-tags: [${tags.map((t) => JSON.stringify(t)).join(", ")}]`);
+      }
+    }
   } else if (proto === "shadowquic") {
     if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
     if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
@@ -9857,8 +9908,42 @@ function formatProxyYaml(p) {
     if (p.username) lines.push(`    username: ${JSON.stringify(p.username)}`);
     if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
   } else if (proto === "sudoku") {
-    if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
-    if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
+    const keyVal = p.key || p.password;
+    const serverKey = p.serverKey || p["server-key"];
+    if (keyVal) lines.push(`    key: ${JSON.stringify(String(keyVal))}`);
+    if (serverKey) {
+      lines.push(`    server-key: ${JSON.stringify(String(serverKey))}`);
+      const padRate = Number(p.paddingRate ?? p["padding-rate"]);
+      if (!isNaN(padRate) && padRate >= 0 && padRate <= 1) lines.push(`    padding-rate: ${padRate}`);
+      const udpMode = String(p.udpMode || p["udp-mode"] || "").toLowerCase();
+      if (["on", "off", "force"].includes(udpMode)) lines.push(`    udp-mode: ${JSON.stringify(udpMode)}`);
+      const conns = parseInt(p.conns, 10);
+      if (!isNaN(conns) && conns >= 1) lines.push(`    conns: ${conns}`);
+      const tt = String(p.tableType || p["table-type"] || "").toLowerCase();
+      if (["prefer_ascii", "prefer_entropy"].includes(tt)) lines.push(`    table-type: ${tt}`);
+      if (p.httpmask && typeof p.httpmask === "object") {
+        lines.push(`    httpmask:`);
+        if (p.httpmask.disable !== void 0) lines.push(`      disable: ${Boolean(p.httpmask.disable)}`);
+        if (p.httpmask.tls !== void 0) lines.push(`      tls: ${Boolean(p.httpmask.tls)}`);
+        if (p.httpmask.host) lines.push(`      host: ${JSON.stringify(String(p.httpmask.host))}`);
+      }
+    } else {
+      if (p.password && !p.key) lines.push(`    password: ${JSON.stringify(p.password)}`);
+      if (sni) lines.push(`    sni: ${JSON.stringify(sni)}`);
+      const tt = String(p.tableType || p["table-type"] || "").toLowerCase();
+      if (tt) lines.push(`    table-type: ${tt}`);
+      const padRate = Number(p.paddingRate ?? p["padding-rate"]);
+      if (!isNaN(padRate) && padRate >= 0 && padRate <= 1) lines.push(`    padding-rate: ${padRate}`);
+      if (p.httpmask && typeof p.httpmask === "object") {
+        lines.push(`    httpmask:`);
+        if (p.httpmask.disable !== void 0) lines.push(`      disable: ${Boolean(p.httpmask.disable)}`);
+        if (p.httpmask.mode) lines.push(`      mode: ${p.httpmask.mode}`);
+        if (p.httpmask.tls !== void 0) lines.push(`      tls: ${Boolean(p.httpmask.tls)}`);
+        if (p.httpmask.host) lines.push(`      host: ${JSON.stringify(String(p.httpmask.host))}`);
+        if (p.httpmask["path-root"]) lines.push(`      path-root: ${JSON.stringify(String(p.httpmask["path-root"]))}`);
+        if (p.httpmask.multiplex) lines.push(`      multiplex: ${JSON.stringify(String(p.httpmask.multiplex))}`);
+      }
+    }
   } else if (proto === "mieru") {
     if (p.username) lines.push(`    username: ${JSON.stringify(p.username)}`);
     if (p.password) lines.push(`    password: ${JSON.stringify(p.password)}`);
@@ -9983,6 +10068,7 @@ function streamQuery(stream = {}) {
   } else if (network === "xdrive") {
     const xd = stream.xdriveSettings || {};
     if (xd.service) q.set("service", xd.service);
+    if (xd.service === "db" && xd.endpoint) q.set("endpoint", String(xd.endpoint));
     if (xd.concurrency) q.set("concurrency", String(Math.min(128, parseInt(xd.concurrency, 10) || 8)));
   } else if (network === "tcp") {
     const tcp = stream.tcpSettings || {};
@@ -10009,7 +10095,8 @@ function streamQuery(stream = {}) {
   }
   if (stream.finalmaskSettings || stream.finalmask) {
     const fm = stream.finalmaskSettings || stream.finalmask;
-    if (fm.type) q.set("finalmaskType", fm.type);
+    if (fm.type) q.set("finalmaskType", String(fm.type).toLowerCase() === "sudoku" ? "tsudoku" : fm.type);
+    if (fm.alphabet && /^[a-z0-9]{32}$/.test(String(fm.alphabet))) q.set("fmAlphabet", String(fm.alphabet));
     const pads = fm.paddings || fm.padding;
     if (pads) {
       const pArr = Array.isArray(pads) ? pads : [pads];
@@ -10031,7 +10118,8 @@ function vlessLink(outbound, name) {
   q.set("encryption", user.encryption || "none");
   const net = outbound.streamSettings?.network || "tcp";
   if (net === "tcp" && user.flow) q.set("flow", user.flow);
-  return `vless://${encodeURIComponent(user.id)}@${hostForUri(vnext.address)}:${vnext.port}?${q.toString()}#${encodeHash(name)}`;
+  const encodedId = encodeURIComponent(user.id).replace(/%3A([0-9a-fA-F]{4})$/i, ":$1");
+  return `vless://${encodedId}@${hostForUri(vnext.address)}:${vnext.port}?${q.toString()}#${encodeHash(name)}`;
 }
 function trojanLink(outbound, name) {
   const server = outbound.settings?.servers?.[0];

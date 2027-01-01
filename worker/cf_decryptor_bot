@@ -13993,6 +13993,8 @@ ${lines.join("\n")}`, {
             fileId: f.fileId || "",
             fileName: f.fileName || f.name || "config",
             kind: f.text ? "text" : f.url ? "url" : "file",
+            isBase64: Boolean(f.isBase64),
+            fileBase64: f.isBase64 && f.fileBase64 ? f.fileBase64 : void 0,
             text: f.text ? String(f.text).slice(0, 6e4) : "",
             url: f.url || ""
           }))
@@ -16320,10 +16322,18 @@ if (jobId) {
         if (item.text) {
           return new Response(item.text, { headers: { "Content-Type": "text/plain; charset=utf-8" } });
         }
+        if (item.isBase64 && item.fileBase64) {
+          return new Response(Buffer.from(item.fileBase64, "base64"), { headers: { "Content-Type": "application/octet-stream" } });
+        }
         if (item.fileId && env.BOT_TOKEN) {
-          const bot = new TelegramBot(env.BOT_TOKEN);
-          const buf = await bot.downloadFile(item.fileId);
-          return new Response(buf, { headers: { "Content-Type": "application/octet-stream" } });
+          try {
+            const bot = new TelegramBot(env.BOT_TOKEN);
+            const fileInfo = await bot.getFile(item.fileId);
+            const buf = await bot.downloadFile(fileInfo.file_path);
+            return new Response(buf, { headers: { "Content-Type": "application/octet-stream" } });
+          } catch (dlErr) {
+            return new Response(dlErr?.message || "Telegram file download failed", { status: 502 });
+          }
         }
         return new Response("File unavailable", { status: 404 });
       }

@@ -259,9 +259,11 @@ const PRESETS = [
     "id": "tg_proxy_assistant",
     "name": "TG Proxy Assistant 🤖",
     "summary": "ربات تلگرام برای واکشی پروکسی‌ها با امکان ارسال به کانال یا دریافت مستقیم فایل کانفیگ در چت.",
-    "url": "https://raw.githubusercontent.com/10ium/free-config/refs/heads/main/worker/TG-Proxy_Assistant",
-    "pathSuffix": "/",
-    "kvBindings": [],
+    "url": "https://raw.githubusercontent.com/10ium/dream-workers/main/workers/tg-proxy-assistant/worker.js",
+    "pathSuffix": "/setup",
+    "kvBindings": [
+      "PROXY_KV"
+    ],
     "vars": [
       {
         "name": "BOT_TOKEN",
@@ -270,10 +272,23 @@ const PRESETS = [
         "description": "توکن ربات تلگرام از BotFather"
       },
       {
-        "name": "ADMIN_ID",
-        "required": true,
+        "name": "ADMIN_USERNAME",
+        "required": false,
+        "defaultValue": "admin",
+        "autoGenType": "static",
+        "description": "نام کاربری پنل مدیریت (پیش‌فرض: admin)"
+      },
+      {
+        "name": "ADMIN_PASSWORD",
+        "required": false,
         "autoGenType": "alphanumeric",
-        "description": "شناسه عددی تلگرام ادمین ربات"
+        "description": "رمز عبور پنل مدیریت وب"
+      },
+      {
+        "name": "WEBHOOK_SECRET",
+        "required": false,
+        "autoGenType": "alphanumeric",
+        "description": "کلید امنیتی اختیاری برای وب‌هوک تلگرام"
       }
     ],
     "features": [
